@@ -1,0 +1,3201 @@
+// shard: archive formats for Cave. tar (v7, POSIX ustar, pax, GNU
+// extensions) and ZIP (PKWARE APPNOTE, ZIP64), reading and writing.
+//
+// Cave's `fs` module has no directory listing, mkdir, stat, chmod or
+// timestamps, so this is a format library over bytes and seekable files:
+//
+//   - tar: a streaming `TarReader` fed chunks (an archive of any size in
+//     bounded memory), `tar_read` over a buffer, and a `TarWriter` that
+//     appends to a buffer the caller may empty between calls.
+//   - ZIP: a `ZipReader` over a `Source` ("read N bytes at an offset",
+//     for a buffer or an open file), and a `ZipWriter` that appends to a
+//     buffer and never seeks.
+//   - `classify_path` / `classify_link` so extraction code can refuse
+//     names that would leave the destination directory, and extractors
+//     (`tar_extract`, `TarExtractor`, `zip_extract_all`) that write regular
+//     files into an existing directory and refuse such names.
+//
+// Nothing here traps on any input: malformed archives give an `Error`.
+// DEFLATE and CRC-32 come from the tuff quarry.
+
+use std::Result
+use std::Option
+use tuff::Format
+
+// ---------------------------------------------------------------- errors
+
+/// What went wrong. Every variant carries one number: a byte offset in the archive for the tar and structural ZIP errors, an entry index for the per-entry ZIP errors, a code for `Limit` and `Misuse`, an OS errno for `Io` (see `append_error`).
+///
+///   - `Truncated(offset)`: the input ends inside a header, an entry or its padding.
+///   - `Io(errno)`: a read, seek, open or write failed (`0` when the cause is unknown).
+///   - `Limit(which)`: a configured limit was passed: 1 long-name size, 2 pax record size, 3 entry count, 4 total size, 5 entry size, 6 central directory size, 7 more than a Cave buffer holds, 8 a field the format cannot hold.
+///   - `Misuse(which)`: a writer or reader was called out of order: 1 an entry is open, 2 no entry is open, 3 more data than declared, 4 less data than declared, 5 already finished, 6 an unusable name, 7 a bad argument.
+///   - `TarChecksum(offset)`: a header block whose checksum is wrong.
+///   - `TarNumber(offset)`: a numeric header field that is not octal or base-256.
+///   - `TarHeader(offset)`: a header that makes no sense otherwise.
+///   - `TarPax(offset)`: a malformed pax extended header record.
+///   - `TarSize(offset)`: a negative size, or one too large to address.
+///   - `ZipNoEnd(size)`: no End Of Central Directory record.
+///   - `ZipAmbiguousEnd(offset)`: more than one plausible End Of Central Directory record.
+///   - `ZipEnd(offset)`: a malformed end record or ZIP64 end record.
+///   - `ZipMultiDisk(offset)`: a multi-volume archive.
+///   - `ZipCentral(offset)`: a malformed central directory entry.
+///   - `ZipLocal(index)`: a malformed local header.
+///   - `ZipMismatch(index)`: local header and central directory disagree.
+///   - `ZipOverlap(index)`: an entry's bytes overlap another entry or the central directory.
+///   - `ZipRatio(index)`: the declared expansion ratio is above the limit.
+///   - `ZipEncrypted(index)`: the entry is encrypted (not supported).
+///   - `ZipMethod(index)`: a compression method other than stored and deflate.
+///   - `ZipData(index)`: the compressed data is corrupt or the wrong length.
+///   - `ZipCrc(index)`: the CRC-32 of the extracted data is wrong.
+///   - `ZipSize(index)`: the extracted size is not the declared size.
+///   - `ZipDescriptor(index)`: the data descriptor is missing or disagrees.
+///   - `ZipIndex(index)`: there is no entry with that index.
+///   - `UnsafePath(index)`: an extractor refused member `index` (counting from 0) because its name is not `Safe` (see `classify_path`).
+pub enum Error {
+    Truncated(i64),
+    Io(i64),
+    Limit(i64),
+    Misuse(i64),
+    TarChecksum(i64),
+    TarNumber(i64),
+    TarHeader(i64),
+    TarPax(i64),
+    TarSize(i64),
+    ZipNoEnd(i64),
+    ZipAmbiguousEnd(i64),
+    ZipEnd(i64),
+    ZipMultiDisk(i64),
+    ZipCentral(i64),
+    ZipLocal(i64),
+    ZipMismatch(i64),
+    ZipOverlap(i64),
+    ZipRatio(i64),
+    ZipEncrypted(i64),
+    ZipMethod(i64),
+    ZipData(i64),
+    ZipCrc(i64),
+    ZipSize(i64),
+    ZipDescriptor(i64),
+    ZipIndex(i64),
+    UnsafePath(i64),
+}
+
+/// A small number identifying an error's variant, in declaration order from 1 (`Truncated`) to 26 (`UnsafePath`), since enums cannot be compared with `==`.
+pub fn error_code(e: Error) -> i32 {
+    match e {
+        Truncated(v) => { return 1 }
+        Io(v) => { return 2 }
+        Limit(v) => { return 3 }
+        Misuse(v) => { return 4 }
+        TarChecksum(v) => { return 5 }
+        TarNumber(v) => { return 6 }
+        TarHeader(v) => { return 7 }
+        TarPax(v) => { return 8 }
+        TarSize(v) => { return 9 }
+        ZipNoEnd(v) => { return 10 }
+        ZipAmbiguousEnd(v) => { return 11 }
+        ZipEnd(v) => { return 12 }
+        ZipMultiDisk(v) => { return 13 }
+        ZipCentral(v) => { return 14 }
+        ZipLocal(v) => { return 15 }
+        ZipMismatch(v) => { return 16 }
+        ZipOverlap(v) => { return 17 }
+        ZipRatio(v) => { return 18 }
+        ZipEncrypted(v) => { return 19 }
+        ZipMethod(v) => { return 20 }
+        ZipData(v) => { return 21 }
+        ZipCrc(v) => { return 22 }
+        ZipSize(v) => { return 23 }
+        ZipDescriptor(v) => { return 24 }
+        ZipIndex(v) => { return 25 }
+        UnsafePath(v) => { return 26 }
+    }
+}
+
+/// The number an error carries: an offset, an entry index, a code or an errno, depending on the variant.
+pub fn error_value(e: Error) -> i64 {
+    match e {
+        Truncated(v) => { return v }
+        Io(v) => { return v }
+        Limit(v) => { return v }
+        Misuse(v) => { return v }
+        TarChecksum(v) => { return v }
+        TarNumber(v) => { return v }
+        TarHeader(v) => { return v }
+        TarPax(v) => { return v }
+        TarSize(v) => { return v }
+        ZipNoEnd(v) => { return v }
+        ZipAmbiguousEnd(v) => { return v }
+        ZipEnd(v) => { return v }
+        ZipMultiDisk(v) => { return v }
+        ZipCentral(v) => { return v }
+        ZipLocal(v) => { return v }
+        ZipMismatch(v) => { return v }
+        ZipOverlap(v) => { return v }
+        ZipRatio(v) => { return v }
+        ZipEncrypted(v) => { return v }
+        ZipMethod(v) => { return v }
+        ZipData(v) => { return v }
+        ZipCrc(v) => { return v }
+        ZipSize(v) => { return v }
+        ZipDescriptor(v) => { return v }
+        ZipIndex(v) => { return v }
+        UnsafePath(v) => { return v }
+    }
+}
+
+fn error_text(code: i32) -> str {
+    if code == 1 { return "truncated archive at byte" }
+    if code == 2 { return "input/output error, errno" }
+    if code == 3 { return "limit exceeded, limit" }
+    if code == 4 { return "call out of order, code" }
+    if code == 5 { return "tar header checksum mismatch at byte" }
+    if code == 6 { return "invalid tar numeric field in header at byte" }
+    if code == 7 { return "invalid tar header at byte" }
+    if code == 8 { return "malformed pax record in header at byte" }
+    if code == 9 { return "invalid tar entry size in header at byte" }
+    if code == 10 { return "no zip end-of-central-directory record in bytes" }
+    if code == 11 { return "ambiguous zip end-of-central-directory record at byte" }
+    if code == 12 { return "invalid zip end record at byte" }
+    if code == 13 { return "multi-volume zip archive, end record at byte" }
+    if code == 14 { return "invalid zip central directory entry at byte" }
+    if code == 15 { return "invalid zip local header, entry" }
+    if code == 16 { return "zip local header disagrees with central directory, entry" }
+    if code == 17 { return "overlapping zip entries, entry" }
+    if code == 18 { return "zip expansion ratio above the limit, entry" }
+    if code == 19 { return "encrypted zip entry not supported, entry" }
+    if code == 20 { return "zip compression method not supported, entry" }
+    if code == 21 { return "corrupt zip entry data, entry" }
+    if code == 22 { return "zip entry CRC-32 mismatch, entry" }
+    if code == 23 { return "zip entry size mismatch, entry" }
+    if code == 24 { return "invalid zip data descriptor, entry" }
+    if code == 25 { return "no such zip entry, index" }
+    return "unsafe member name refused, entry"
+}
+
+/// Append a one-line description of an error, such as `tar header checksum mismatch at byte 512`.
+pub fn append_error(out: &mut bytes, e: Error) {
+    let t = error_text(error_code(e))
+    std::append_str(out, &t)
+    push(out, ' ')
+    std::append_i64_decimal(out, error_value(e))
+}
+
+// ------------------------------------------------------------ byte tools
+
+fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { return a }
+    return b
+}
+
+fn le16(b: &[u8], at: i32) -> i32 {
+    return (b[at] as i32) | ((b[at + 1] as i32) << 8)
+}
+
+fn le32(b: &[u8], at: i32) -> i64 {
+    return (b[at] as i64) | ((b[at + 1] as i64) << 8) | ((b[at + 2] as i64) << 16) | ((b[at + 3] as i64) << 24)
+}
+
+// May be negative when the top bit is set: callers reject negatives.
+fn le64(b: &[u8], at: i32) -> i64 {
+    return le32(b, at) | (le32(b, at + 4) << 32)
+}
+
+fn put16(out: &mut bytes, v: i32) {
+    push(out, (v & 255) as u8)
+    push(out, ((v >> 8) & 255) as u8)
+}
+
+fn put32(out: &mut bytes, v: i64) {
+    push(out, (v & 255) as u8)
+    push(out, ((v >> 8) & 255) as u8)
+    push(out, ((v >> 16) & 255) as u8)
+    push(out, ((v >> 24) & 255) as u8)
+}
+
+fn put64(out: &mut bytes, v: i64) {
+    put32(out, v & 4294967295)
+    put32(out, (v >> 32) & 4294967295)
+}
+
+fn zeros(n: i32) -> bytes {
+    var b: bytes = seq_new()
+    for i in 0..n {
+        push(b, 0)
+    }
+    return b
+}
+
+fn append_zeros(out: &mut bytes, n: i32) {
+    for i in 0..n {
+        push(out, 0)
+    }
+}
+
+fn clone_list(src: &[bytes]) -> [bytes] {
+    var out: [bytes] = seq_new()
+    for i in 0..len(src) {
+        push(out, std::clone_bytes(&src[i]))
+    }
+    return out
+}
+
+fn is_ascii(b: &[u8]) -> bool {
+    for i in 0..len(b) {
+        if b[i] >= 128 { return false }
+    }
+    return true
+}
+
+fn has_nul(b: &[u8]) -> bool {
+    for i in 0..len(b) {
+        if b[i] == 0 { return true }
+    }
+    return false
+}
+
+// ------------------------------------------------------------ path safety
+
+/// How an archive member name relates to the directory it would be extracted into.
+///
+///   - `Safe`: a relative name that stays inside.
+///   - `Empty`: no name at all.
+///   - `Absolute`: starts with `/` or `\`, or with a drive letter and colon.
+///   - `Escapes`: has a `..` component (or, for a symbolic link target, climbs above the destination).
+///   - `HasNul`: contains a NUL byte.
+pub enum PathClass {
+    Safe,
+    Empty,
+    Absolute,
+    Escapes,
+    HasNul,
+}
+
+/// 0 for `Safe`, 1 `Empty`, 2 `Absolute`, 3 `Escapes`, 4 `HasNul`.
+pub fn path_class_code(c: PathClass) -> i32 {
+    match c {
+        Safe => { return 0 }
+        Empty => { return 1 }
+        Absolute => { return 2 }
+        Escapes => { return 3 }
+        HasNul => { return 4 }
+    }
+}
+
+fn is_sep(c: u8) -> bool {
+    return c == '/' || c == '\\'
+}
+
+fn is_drive(name: &[u8]) -> bool {
+    if len(name) < 2 { return false }
+    let c = name[0]
+    let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    return letter && name[1] == ':'
+}
+
+/// Classify an entry name for extraction. Any `..` component is `Escapes`, even one that would stay inside (`a/../b`), as GNU tar treats it; `\` counts as a separator as well as `/`, so the answer is also right on systems that use it.
+pub fn classify_path(name: &[u8]) -> PathClass {
+    let n = len(name)
+    if n == 0 { return PathClass::Empty }
+    if has_nul(name) { return PathClass::HasNul }
+    if is_sep(name[0]) || is_drive(name) { return PathClass::Absolute }
+    var start = 0
+    for i in 0..n + 1 {
+        if i == n || is_sep(name[i]) {
+            if i - start == 2 && name[start] == '.' && name[start + 1] == '.' {
+                return PathClass::Escapes
+            }
+            start = i + 1
+        }
+    }
+    return PathClass::Safe
+}
+
+/// Whether `classify_path(name)` is `Safe`.
+pub fn is_safe_path(name: &[u8]) -> bool {
+    return path_class_code(classify_path(name)) == 0
+}
+
+/// Classify a link target. A hard link's target is another member name, so it is classified as `classify_path` does. A symbolic link's target is relative to the directory holding the link `entry_name`: it is `Escapes` when its `..` components climb above the extraction directory at any point.
+pub fn classify_link(entry_name: &[u8], target: &[u8], symbolic: bool) -> PathClass {
+    if !symbolic { return classify_path(target) }
+    let n = len(target)
+    if n == 0 { return PathClass::Empty }
+    if has_nul(target) { return PathClass::HasNul }
+    if is_sep(target[0]) || is_drive(target) { return PathClass::Absolute }
+    // Depth of the directory that holds the link.
+    var depth = 0
+    var start = 0
+    let m = len(entry_name)
+    for i in 0..m {
+        if is_sep(entry_name[i]) {
+            let w = i - start
+            if w == 2 && entry_name[start] == '.' && entry_name[start + 1] == '.' {
+                return PathClass::Escapes
+            }
+            if w > 0 && !(w == 1 && entry_name[start] == '.') {
+                depth = depth + 1
+            }
+            start = i + 1
+        }
+    }
+    start = 0
+    for i in 0..n + 1 {
+        if i == n || is_sep(target[i]) {
+            let w = i - start
+            if w == 2 && target[start] == '.' && target[start + 1] == '.' {
+                depth = depth - 1
+                if depth < 0 { return PathClass::Escapes }
+            } else if w > 0 && !(w == 1 && target[start] == '.') {
+                depth = depth + 1
+            }
+            start = i + 1
+        }
+    }
+    return PathClass::Safe
+}
+
+// -------------------------------------------------------------- calendar
+
+/// Seconds since 1970-01-01T00:00:00 for a civil date and time taken as UTC (proleptic Gregorian). Out-of-range fields are not checked: month 13 is January of the next year's arithmetic neighbour, as the formula gives.
+pub fn civil_to_unix(year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32) -> i64 {
+    var y = year as i64
+    let m = month as i64
+    if m <= 2 { y = y - 1 }
+    var era = y / 400
+    if y < 0 { era = (y - 399) / 400 }
+    let yoe = y - era * 400
+    var mp = m - 3
+    if m <= 2 { mp = m + 9 }
+    let doy = (153 * mp + 2) / 5 + (day as i64) - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    return days * 86400 + (hour as i64) * 3600 + (minute as i64) * 60 + (second as i64)
+}
+
+/// A civil date and time: the fields of a ZIP entry's MS-DOS time, or the result of `unix_to_civil`.
+pub struct Civil {
+    year: i32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    second: i32,
+}
+
+/// The UTC civil date and time of a count of seconds since 1970. Times outside years -9999 to 9999 are clamped to that range.
+pub fn unix_to_civil(seconds: i64) -> Civil {
+    var s = seconds
+    if s < -377705116800 { s = -377705116800 }
+    if s > 253402300799 { s = 253402300799 }
+    var days = s / 86400
+    var rem = s % 86400
+    if rem < 0 {
+        rem = rem + 86400
+        days = days - 1
+    }
+    let z = days + 719468
+    var era = z / 146097
+    if z < 0 { era = (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    var y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    var m = mp + 3
+    if mp >= 10 { m = mp - 9 }
+    if m <= 2 { y = y + 1 }
+    return Civil {
+        year: y as i32,
+        month: m as i32,
+        day: d as i32,
+        hour: (rem / 3600) as i32,
+        minute: ((rem % 3600) / 60) as i32,
+        second: (rem % 60) as i32,
+    }
+}
+
+// ------------------------------------------------------------------- tar
+
+/// The type of a tar entry, from its type flag.
+///
+///   - `Regular` (`0`, NUL), `HardLink` (`1`), `Symlink` (`2`), `CharDevice` (`3`), `BlockDevice` (`4`), `Directory` (`5`, or a regular entry whose name ends in `/`), `Fifo` (`6`), `Contiguous` (`7`).
+///   - `Sparse`: an old GNU sparse file (`S`). Its data is the packed form, which this library does not expand.
+///   - `Unknown`: any other flag; see `type_flag`.
+pub enum EntryKind {
+    Regular,
+    HardLink,
+    Symlink,
+    CharDevice,
+    BlockDevice,
+    Directory,
+    Fifo,
+    Contiguous,
+    Sparse,
+    Unknown,
+}
+
+/// 0 `Regular`, 1 `HardLink`, 2 `Symlink`, 3 `CharDevice`, 4 `BlockDevice`, 5 `Directory`, 6 `Fifo`, 7 `Contiguous`, 8 `Sparse`, 9 `Unknown`.
+pub fn kind_code(k: EntryKind) -> i32 {
+    match k {
+        Regular => { return 0 }
+        HardLink => { return 1 }
+        Symlink => { return 2 }
+        CharDevice => { return 3 }
+        BlockDevice => { return 4 }
+        Directory => { return 5 }
+        Fifo => { return 6 }
+        Contiguous => { return 7 }
+        Sparse => { return 8 }
+        Unknown => { return 9 }
+    }
+}
+
+/// The header dialect a tar entry was read from: 0 v7 (no magic), 1 POSIX ustar, 2 GNU (`ustar  `), 3 pax (a ustar header with extended records). `tar_format_code` gives the number.
+pub enum TarFormat {
+    V7,
+    Ustar,
+    Gnu,
+    Pax,
+}
+
+/// 0 `V7`, 1 `Ustar`, 2 `Gnu`, 3 `Pax`.
+pub fn tar_format_code(f: TarFormat) -> i32 {
+    match f {
+        V7 => { return 0 }
+        Ustar => { return 1 }
+        Gnu => { return 2 }
+        Pax => { return 3 }
+    }
+}
+
+/// One tar member: what a reader found, or what a writer is to write.
+///
+///   - `name`, `link_name`: raw bytes, as stored (usually UTF-8), after ustar prefix joining, GNU long-name records and pax `path` / `linkpath`.
+///   - `kind`, `type_flag`: the entry type and the raw flag byte.
+///   - `mode`, `uid`, `gid`, `uname`, `gname`, `dev_major`, `dev_minor`: as stored (pax `uid`, `gid`, `uname`, `gname` applied).
+///   - `size`: bytes of data that follow the header in the archive; 0 for links, directories, devices and FIFOs.
+///   - `mtime`, `mtime_nanos`: seconds since 1970 (may be negative) and the fraction from a pax `mtime`, 0 to 999999999.
+///   - `format`: the dialect (reader only).
+///   - `sparse`, `real_size`: set for old GNU sparse entries and pax entries with `GNU.sparse.*` records; the data is then a packed layout this library does not expand. `real_size` is the expanded size when the header gives it, else `size`.
+///   - `pax_keys`, `pax_values`: the pax records in force for this entry that are not reflected in the fields above (for example `atime`, `SCHILY.xattr.*`). A writer emits them.
+///   - `header_offset`, `data_offset`: where the entry's first header block (its GNU long-name or pax extended header, if any; not a preceding pax global header) and its data start in the archive (reader only).
+pub struct TarEntry {
+    name: bytes,
+    link_name: bytes,
+    kind: EntryKind,
+    type_flag: u8,
+    mode: i64,
+    uid: i64,
+    gid: i64,
+    size: i64,
+    mtime: i64,
+    mtime_nanos: i32,
+    uname: bytes,
+    gname: bytes,
+    dev_major: i64,
+    dev_minor: i64,
+    format: TarFormat,
+    sparse: bool,
+    real_size: i64,
+    pax_keys: [bytes],
+    pax_values: [bytes],
+    header_offset: i64,
+    data_offset: i64,
+}
+
+/// A regular-file entry named `name` with the writer's defaults: mode 0644, uid and gid 0, mtime 0, no owner names. Change the fields before passing it to `tar_add` or `tar_begin`.
+pub fn tar_entry(name: &[u8]) -> TarEntry {
+    return TarEntry {
+        name: std::clone_bytes(name),
+        link_name: seq_new(),
+        kind: EntryKind::Regular,
+        type_flag: '0',
+        mode: 420,
+        uid: 0,
+        gid: 0,
+        size: 0,
+        mtime: 0,
+        mtime_nanos: 0,
+        uname: seq_new(),
+        gname: seq_new(),
+        dev_major: 0,
+        dev_minor: 0,
+        format: TarFormat::Ustar,
+        sparse: false,
+        real_size: 0,
+        pax_keys: seq_new(),
+        pax_values: seq_new(),
+        header_offset: 0,
+        data_offset: 0,
+    }
+}
+
+/// A directory entry (mode 0755). A trailing `/` is added to the name when it is written.
+pub fn tar_dir_entry(name: &[u8]) -> TarEntry {
+    var e = tar_entry(name)
+    e.kind = EntryKind::Directory
+    e.type_flag = '5'
+    e.mode = 493
+    return e
+}
+
+/// A symbolic-link entry `name` pointing at `target` (mode 0777).
+pub fn tar_symlink_entry(name: &[u8], target: &[u8]) -> TarEntry {
+    var e = tar_entry(name)
+    e.kind = EntryKind::Symlink
+    e.type_flag = '2'
+    e.mode = 511
+    e.link_name = std::clone_bytes(target)
+    return e
+}
+
+/// A hard-link entry `name` linked to the earlier member `target`.
+pub fn tar_hardlink_entry(name: &[u8], target: &[u8]) -> TarEntry {
+    var e = tar_entry(name)
+    e.kind = EntryKind::HardLink
+    e.type_flag = '1'
+    e.link_name = std::clone_bytes(target)
+    return e
+}
+
+/// An independent copy of an entry.
+pub fn tar_entry_clone(e: &TarEntry) -> TarEntry {
+    return TarEntry {
+        name: std::clone_bytes(&e.name),
+        link_name: std::clone_bytes(&e.link_name),
+        kind: e.kind,
+        type_flag: e.type_flag,
+        mode: e.mode,
+        uid: e.uid,
+        gid: e.gid,
+        size: e.size,
+        mtime: e.mtime,
+        mtime_nanos: e.mtime_nanos,
+        uname: std::clone_bytes(&e.uname),
+        gname: std::clone_bytes(&e.gname),
+        dev_major: e.dev_major,
+        dev_minor: e.dev_minor,
+        format: e.format,
+        sparse: e.sparse,
+        real_size: e.real_size,
+        pax_keys: clone_list(&e.pax_keys),
+        pax_values: clone_list(&e.pax_values),
+        header_offset: e.header_offset,
+        data_offset: e.data_offset,
+    }
+}
+
+/// Limits a tar reader enforces on the parts of an archive it must hold in memory.
+///
+///   - `max_name`: the largest GNU long-name or long-link record, in bytes (default 65536).
+///   - `max_pax`: the largest pax extended header, and the most global pax data kept, in bytes (default 1048576).
+pub struct TarLimits {
+    max_name: i64,
+    max_pax: i64,
+}
+
+/// The default limits: names to 64 KiB, pax headers to 1 MiB.
+pub fn tar_limits() -> TarLimits {
+    return TarLimits { max_name: 65536, max_pax: 1048576 }
+}
+
+/// What `tar_reader_step` found.
+///
+///   - `NeedInput`: the chunk is used up; call again with the next one, or `tar_reader_finish` at the end of the input.
+///   - `Header`: a member's headers are complete: read `reader.entry`.
+///   - `Data`: `chunk[step.start:step.end]` is the next piece of the current member's data.
+///   - `EntryEnd`: the current member's data is complete.
+///   - `End`: the end-of-archive marker (two zero blocks) was read. Anything after it is ignored.
+pub enum TarEvent {
+    NeedInput,
+    Header,
+    Data,
+    EntryEnd,
+    End,
+}
+
+/// 0 `NeedInput`, 1 `Header`, 2 `Data`, 3 `EntryEnd`, 4 `End`.
+pub fn tar_event_code(e: TarEvent) -> i32 {
+    match e {
+        NeedInput => { return 0 }
+        Header => { return 1 }
+        Data => { return 2 }
+        EntryEnd => { return 3 }
+        End => { return 4 }
+    }
+}
+
+/// The result of one `tar_reader_step`: the event, the position in the chunk to pass to the next call (`next`), and for `Data` the range `start..end` of the chunk that is member data.
+pub struct TarStep {
+    event: TarEvent,
+    next: i32,
+    start: i32,
+    end: i32,
+}
+
+/// A streaming tar reader: a state machine fed chunks of any size. It holds one header block, the current long name or pax header, and the global pax records; never member data.
+///
+///   - `entry`: the current member, valid from a `Header` event until the next one.
+///   - `offset`: bytes of the archive consumed so far.
+///   - `entries`: members seen so far.
+///   - `complete`: whether the end-of-archive marker has been read.
+///   - `global_keys`, `global_values`: the pax global records (`g` headers) in force.
+pub struct TarReader {
+    entry: TarEntry,
+    offset: i64,
+    entries: i64,
+    complete: bool,
+    global_keys: [bytes],
+    global_values: [bytes],
+    limits: TarLimits,
+    state: i32,
+    block: bytes,
+    meta: bytes,
+    meta_kind: u8,
+    meta_remaining: i64,
+    meta_at: i64,
+    remaining: i64,
+    skip: i64,
+    zero_blocks: i32,
+    long_name: bytes,
+    has_long_name: bool,
+    long_link: bytes,
+    has_long_link: bool,
+    local_keys: [bytes],
+    local_values: [bytes],
+    has_local: bool,
+    global_bytes: i64,
+    first_at: i64,
+}
+
+/// A reader at the start of an archive, with the given limits.
+pub fn tar_reader_new(limits: &TarLimits) -> TarReader {
+    let none: bytes = seq_new()
+    return TarReader {
+        entry: tar_entry(&none),
+        offset: 0,
+        entries: 0,
+        complete: false,
+        global_keys: seq_new(),
+        global_values: seq_new(),
+        limits: TarLimits { max_name: limits.max_name, max_pax: limits.max_pax },
+        state: 0,
+        block: seq_new(),
+        meta: seq_new(),
+        meta_kind: 0,
+        meta_remaining: 0,
+        meta_at: 0,
+        remaining: 0,
+        skip: 0,
+        zero_blocks: 0,
+        long_name: seq_new(),
+        has_long_name: false,
+        long_link: seq_new(),
+        has_long_link: false,
+        local_keys: seq_new(),
+        local_values: seq_new(),
+        has_local: false,
+        global_bytes: 0,
+        first_at: -1,
+    }
+}
+
+// A numeric header field: octal with optional leading spaces and a space
+// or NUL terminator (or none), or GNU base-256 (first byte 128, or 255 for
+// a negative number). A blank field is 0.
+fn tar_number(b: &[u8], start: i32, n: i32) -> Option<i64> {
+    let first = b[start]
+    if first >= 128 {
+        if first != 128 && first != 255 { return Option::None }
+        var v: i64 = 0
+        if first == 255 { v = -1 }
+        for i in 1..n {
+            if v >= 36028797018963968 || v < -36028797018963968 { return Option::None }
+            v = (v << 8) | (b[start + i] as i64)
+        }
+        return Option::Some(v)
+    }
+    var i = start
+    let end = start + n
+    while i < end && b[i] == ' ' {
+        i = i + 1
+    }
+    var v: i64 = 0
+    while i < end && b[i] >= '0' && b[i] <= '7' {
+        if v >= 1152921504606846976 { return Option::None }
+        v = v * 8 + ((b[i] - '0') as i64)
+        i = i + 1
+    }
+    while i < end {
+        if b[i] != ' ' && b[i] != 0 { return Option::None }
+        i = i + 1
+    }
+    return Option::Some(v)
+}
+
+fn tar_num(b: &[u8], start: i32, n: i32, at: i64) -> Result<i64, Error> {
+    match tar_number(b, start, n) {
+        Some(v) => { return Result::Ok(v) }
+        None => { return Result::Err(Error::TarNumber(at)) }
+    }
+}
+
+// The bytes of a text field up to its first NUL.
+fn tar_text(b: &[u8], start: i32, n: i32) -> bytes {
+    var out: bytes = seq_new()
+    for i in 0..n {
+        let c = b[start + i]
+        if c == 0 { break }
+        push(out, c)
+    }
+    return out
+}
+
+fn tar_checksum_ok(b: &[u8]) -> bool {
+    var unsigned_sum: i64 = 0
+    var signed_sum: i64 = 0
+    for i in 0..512 {
+        var c = b[i] as i64
+        if i >= 148 && i < 156 { c = 32 }
+        unsigned_sum = unsigned_sum + c
+        if c >= 128 {
+            signed_sum = signed_sum + c - 256
+        } else {
+            signed_sum = signed_sum + c
+        }
+    }
+    match tar_number(b, 148, 8) {
+        Some(v) => { return v == unsigned_sum || v == signed_sum }
+        None => { return false }
+    }
+}
+
+fn is_zero_block(b: &[u8]) -> bool {
+    for i in 0..512 {
+        if b[i] != 0 { return false }
+    }
+    return true
+}
+
+fn pad_of(size: i64) -> i64 {
+    return (512 - (size % 512)) % 512
+}
+
+struct PaxTime {
+    ok: bool,
+    sec: i64,
+    nanos: i32,
+}
+
+// A pax time: `[-]digits[.digits]`.
+fn pax_time(v: &[u8]) -> PaxTime {
+    let bad = PaxTime { ok: false, sec: 0, nanos: 0 }
+    let n = len(v)
+    var i = 0
+    var neg = false
+    if i < n && v[i] == '-' {
+        neg = true
+        i = 1
+    }
+    let first = i
+    var sec: i64 = 0
+    while i < n && v[i] >= '0' && v[i] <= '9' {
+        if sec > 900000000000000000 { return bad }
+        sec = sec * 10 + ((v[i] - '0') as i64)
+        i = i + 1
+    }
+    if i == first { return bad }
+    var nanos = 0
+    if i < n {
+        if v[i] != '.' { return bad }
+        i = i + 1
+        var digits = 0
+        while i < n {
+            if v[i] < '0' || v[i] > '9' { return bad }
+            if digits < 9 {
+                nanos = nanos * 10 + ((v[i] - '0') as i32)
+                digits = digits + 1
+            }
+            i = i + 1
+        }
+        while digits < 9 {
+            nanos = nanos * 10
+            digits = digits + 1
+        }
+    }
+    if neg {
+        sec = -sec
+        if nanos > 0 {
+            sec = sec - 1
+            nanos = 1000000000 - nanos
+        }
+    }
+    return PaxTime { ok: true, sec: sec, nanos: nanos }
+}
+
+// Split pax records `LEN key=value\n` into parallel lists.
+fn pax_parse(meta: &[u8], keys: &mut [bytes], values: &mut [bytes]) -> bool {
+    let total = len(meta)
+    var p = 0
+    while p < total {
+        var q = p
+        var n: i64 = 0
+        while q < total && meta[q] >= '0' && meta[q] <= '9' {
+            n = n * 10 + ((meta[q] - '0') as i64)
+            if n > 2147483647 { return false }
+            q = q + 1
+        }
+        if q == p || q >= total || meta[q] != ' ' { return false }
+        if n > ((total - p) as i64) { return false }
+        let end = p + (n as i32)
+        if end < q + 4 { return false }
+        if meta[end - 1] != '\n' { return false }
+        var eq = q + 1
+        while eq < end - 1 && meta[eq] != '=' {
+            eq = eq + 1
+        }
+        if eq >= end - 1 || eq == q + 1 { return false }
+        push(keys, std::clone_bytes(meta[q + 1:eq]))
+        push(values, std::clone_bytes(meta[eq + 1:end - 1]))
+        p = end
+    }
+    return true
+}
+
+fn list_find(keys: &[bytes], key: &[u8]) -> i32 {
+    for i in 0..len(keys) {
+        if std::bytes_eq(&keys[i], key) { return i }
+    }
+    return -1
+}
+
+// Apply one pax record to an entry. False when a recognised key has a
+// malformed value.
+fn pax_apply(e: &mut TarEntry, key: &[u8], value: &[u8]) -> bool {
+    if len(value) == 0 { return true }
+    if std::bytes_eq_str(key, "path") {
+        e.name = std::clone_bytes(value)
+        return true
+    }
+    if std::bytes_eq_str(key, "linkpath") {
+        e.link_name = std::clone_bytes(value)
+        return true
+    }
+    if std::bytes_eq_str(key, "uname") {
+        e.uname = std::clone_bytes(value)
+        return true
+    }
+    if std::bytes_eq_str(key, "gname") {
+        e.gname = std::clone_bytes(value)
+        return true
+    }
+    if std::bytes_eq_str(key, "size") {
+        match std::parse_nonnegative_i64(value) {
+            Some(v) => { e.size = v }
+            None => { return false }
+        }
+        return true
+    }
+    if std::bytes_eq_str(key, "uid") {
+        match std::parse_i64_decimal(value) {
+            Some(v) => { e.uid = v }
+            None => { return false }
+        }
+        return true
+    }
+    if std::bytes_eq_str(key, "gid") {
+        match std::parse_i64_decimal(value) {
+            Some(v) => { e.gid = v }
+            None => { return false }
+        }
+        return true
+    }
+    if std::bytes_eq_str(key, "mtime") {
+        let t = pax_time(value)
+        if !t.ok { return false }
+        e.mtime = t.sec
+        e.mtime_nanos = t.nanos
+        return true
+    }
+    if std::bytes_starts_with_str(key, "GNU.sparse.") {
+        e.sparse = true
+        if std::bytes_eq_str(key, "GNU.sparse.name") {
+            e.name = std::clone_bytes(value)
+            return true
+        }
+        if std::bytes_eq_str(key, "GNU.sparse.realsize") || std::bytes_eq_str(key, "GNU.sparse.size") {
+            match std::parse_nonnegative_i64(value) {
+                Some(v) => { e.real_size = v }
+                None => { return false }
+            }
+        }
+    }
+    push(e.pax_keys, std::clone_bytes(key))
+    push(e.pax_values, std::clone_bytes(value))
+    return true
+}
+
+// Build the entry for a member header block `b` at offset `at`, applying
+// the pending long name, long link and pax records.
+fn tar_build_entry(r: &mut TarReader, b: &[u8], at: i64) -> Result<TarEntry, Error> {
+    let flag = b[156]
+    var format = TarFormat::V7
+    var ustar = false
+    var gnu = false
+    if b[257] == 'u' && b[258] == 's' && b[259] == 't' && b[260] == 'a' && b[261] == 'r' {
+        if b[262] == 0 {
+            ustar = true
+            format = TarFormat::Ustar
+        } else if b[262] == ' ' && b[263] == ' ' && b[264] == 0 {
+            gnu = true
+            format = TarFormat::Gnu
+        }
+    }
+    let none: bytes = seq_new()
+    var e = tar_entry(&none)
+    e.format = format
+    e.type_flag = flag
+    e.name = tar_text(b, 0, 100)
+    if ustar && b[345] != 0 {
+        var full = tar_text(b, 345, 155)
+        push(full, '/')
+        std::append_bytes(&mut full, &e.name)
+        e.name = full
+    }
+    e.link_name = tar_text(b, 157, 100)
+    e.mode = tar_num(b, 100, 8, at)?
+    e.uid = tar_num(b, 108, 8, at)?
+    e.gid = tar_num(b, 116, 8, at)?
+    e.size = tar_num(b, 124, 12, at)?
+    e.mtime = tar_num(b, 136, 12, at)?
+    if ustar || gnu {
+        e.uname = tar_text(b, 265, 32)
+        e.gname = tar_text(b, 297, 32)
+        e.dev_major = tar_num(b, 329, 8, at)?
+        e.dev_minor = tar_num(b, 337, 8, at)?
+    }
+    if r.has_long_name {
+        e.name = std::clone_bytes(&r.long_name)
+    }
+    if r.has_long_link {
+        e.link_name = std::clone_bytes(&r.long_link)
+    }
+    e.real_size = -1
+    if flag == 'S' {
+        e.sparse = true
+        if gnu {
+            e.real_size = tar_num(b, 483, 12, at)?
+        }
+    }
+    var pax_ok = true
+    for i in 0..len(r.global_keys) {
+        if list_find(&r.local_keys, &r.global_keys[i]) < 0 {
+            if !pax_apply(&mut e, &r.global_keys[i], &r.global_values[i]) { pax_ok = false }
+        }
+    }
+    for i in 0..len(r.local_keys) {
+        if !pax_apply(&mut e, &r.local_keys[i], &r.local_values[i]) { pax_ok = false }
+    }
+    if !pax_ok { return Result::Err(Error::TarPax(at)) }
+    if r.has_local || len(r.global_keys) > 0 {
+        e.format = TarFormat::Pax
+    }
+    if e.size < 0 || e.size > 4611686018427387904 {
+        return Result::Err(Error::TarSize(at))
+    }
+    var kind = EntryKind::Unknown
+    if flag == '0' || flag == 0 {
+        kind = EntryKind::Regular
+        let n = len(e.name)
+        if n > 0 && e.name[n - 1] == '/' { kind = EntryKind::Directory }
+    } else if flag == '1' {
+        kind = EntryKind::HardLink
+    } else if flag == '2' {
+        kind = EntryKind::Symlink
+    } else if flag == '3' {
+        kind = EntryKind::CharDevice
+    } else if flag == '4' {
+        kind = EntryKind::BlockDevice
+    } else if flag == '5' {
+        kind = EntryKind::Directory
+    } else if flag == '6' {
+        kind = EntryKind::Fifo
+    } else if flag == '7' {
+        kind = EntryKind::Contiguous
+    } else if flag == 'S' {
+        kind = EntryKind::Sparse
+    }
+    e.kind = kind
+    if flag >= '1' && flag <= '6' {
+        e.size = 0
+    }
+    if e.real_size < 0 { e.real_size = e.size }
+    return Result::Ok(e)
+}
+
+// Handle one header block. 0: go on reading; 1: a member header is ready;
+// 2: end of archive; 3: sparse extension blocks follow.
+fn tar_header_block(r: &mut TarReader, b: &[u8]) -> Result<i32, Error> {
+    let at = r.offset
+    r.offset = r.offset + 512
+    if b[0] == 0 && is_zero_block(b) {
+        r.zero_blocks = r.zero_blocks + 1
+        if r.zero_blocks >= 2 {
+            r.complete = true
+            r.state = 5
+            return Result::Ok(2)
+        }
+        return Result::Ok(0)
+    }
+    r.zero_blocks = 0
+    if !tar_checksum_ok(b) {
+        return Result::Err(Error::TarChecksum(at))
+    }
+    let flag = b[156]
+    // A global pax header belongs to the archive, not to the next member.
+    if r.first_at < 0 && flag != 'g' { r.first_at = at }
+    if flag == 'L' || flag == 'K' || flag == 'x' || flag == 'X' || flag == 'g' {
+        let size = tar_num(b, 124, 12, at)?
+        if size < 0 { return Result::Err(Error::TarSize(at)) }
+        if flag == 'L' || flag == 'K' {
+            if size > r.limits.max_name { return Result::Err(Error::Limit(1)) }
+        } else {
+            if size > r.limits.max_pax { return Result::Err(Error::Limit(2)) }
+        }
+        r.meta_kind = flag
+        r.meta = seq_new()
+        r.meta_remaining = size
+        r.meta_at = at
+        r.skip = pad_of(size)
+        r.state = 1
+        return Result::Ok(0)
+    }
+    var e = tar_build_entry(r, b, at)?
+    e.header_offset = r.first_at
+    r.first_at = -1
+    r.remaining = e.size
+    r.skip = pad_of(e.size)
+    r.entry = e
+    r.has_long_name = false
+    r.has_long_link = false
+    if r.has_local {
+        r.local_keys = seq_new()
+        r.local_values = seq_new()
+        r.has_local = false
+    }
+    r.entries = r.entries + 1
+    if flag == 'S' && b[482] != 0 {
+        r.state = 4
+        return Result::Ok(3)
+    }
+    r.entry.data_offset = r.offset
+    r.state = 2
+    return Result::Ok(1)
+}
+
+// A complete long name, long link or pax header is in `r.meta`.
+fn tar_meta_done(r: &mut TarReader) -> Result<bool, Error> {
+    let kind = r.meta_kind
+    let meta = std::clone_bytes(&r.meta)
+    r.meta = seq_new()
+    if kind == 'L' || kind == 'K' {
+        var n = len(meta)
+        // The name ends at its first NUL.
+        for i in 0..len(meta) {
+            if meta[i] == 0 {
+                n = i
+                break
+            }
+        }
+        if kind == 'L' {
+            r.long_name = std::clone_bytes(meta[0:n])
+            r.has_long_name = true
+        } else {
+            r.long_link = std::clone_bytes(meta[0:n])
+            r.has_long_link = true
+        }
+        return Result::Ok(true)
+    }
+    var keys: [bytes] = seq_new()
+    var values: [bytes] = seq_new()
+    if !pax_parse(&meta, &mut keys, &mut values) {
+        return Result::Err(Error::TarPax(r.meta_at))
+    }
+    if kind == 'g' {
+        for i in 0..len(keys) {
+            let at = list_find(&r.global_keys, &keys[i])
+            let k = &keys[i]
+            let v = &values[i]
+            if at >= 0 {
+                let old = &r.global_values[at]
+                r.global_bytes = r.global_bytes - (len(old) as i64) + (len(v) as i64)
+            } else {
+                r.global_bytes = r.global_bytes + (len(k) as i64) + (len(v) as i64)
+            }
+            if r.global_bytes > r.limits.max_pax { return Result::Err(Error::Limit(2)) }
+            let v2 = std::clone_bytes(v)
+            if at >= 0 {
+                r.global_values[at] = v2
+            } else {
+                push(r.global_keys, std::clone_bytes(k))
+                push(r.global_values, v2)
+            }
+        }
+        return Result::Ok(true)
+    }
+    // Local records: a later record for the same key replaces an earlier one.
+    var lk: [bytes] = seq_new()
+    var lv: [bytes] = seq_new()
+    for i in 0..len(keys) {
+        let at = list_find(&lk, &keys[i])
+        if at >= 0 {
+            lv[at] = std::clone_bytes(&values[i])
+        } else {
+            push(lk, std::clone_bytes(&keys[i]))
+            push(lv, std::clone_bytes(&values[i]))
+        }
+    }
+    r.local_keys = lk
+    r.local_values = lv
+    r.has_local = true
+    return Result::Ok(true)
+}
+
+fn tar_step(event: TarEvent, next: i32, start: i32, end: i32) -> Result<TarStep, Error> {
+    return Result::Ok(TarStep { event: event, next: next, start: start, end: end })
+}
+
+/// Advance the reader over `chunk` from position `pos` and report the next event. Call it in a loop, passing `step.next` back as `pos`, until it returns `NeedInput` (give it the next chunk at position 0) or `End`. Chunks may be cut anywhere. After an `Err` the reader must not be used again.
+pub fn tar_reader_step(r: &mut TarReader, chunk: &[u8], pos: i32) -> Result<TarStep, Error> {
+    let n = len(chunk)
+    if pos < 0 || pos > n { return Result::Err(Error::Misuse(7)) }
+    var p = pos
+    while true {
+        if r.state == 5 {
+            return tar_step(TarEvent::End, n, 0, 0)
+        }
+        if r.state == 6 {
+            r.state = 3
+            return tar_step(TarEvent::EntryEnd, p, 0, 0)
+        }
+        if r.state == 3 {
+            if r.skip > 0 {
+                let k = min_i64(r.skip, (n - p) as i64)
+                p = p + (k as i32)
+                r.skip = r.skip - k
+                r.offset = r.offset + k
+                if r.skip > 0 { return tar_step(TarEvent::NeedInput, n, 0, 0) }
+            }
+            r.state = 0
+            continue
+        }
+        if r.state == 2 {
+            if r.remaining == 0 {
+                r.state = 6
+                continue
+            }
+            if p == n { return tar_step(TarEvent::NeedInput, n, 0, 0) }
+            let k = min_i64(r.remaining, (n - p) as i64)
+            r.remaining = r.remaining - k
+            r.offset = r.offset + k
+            let start = p
+            p = p + (k as i32)
+            return tar_step(TarEvent::Data, p, start, p)
+        }
+        if r.state == 1 {
+            if r.meta_remaining > 0 {
+                let k = min_i64(r.meta_remaining, (n - p) as i64)
+                let ki = k as i32
+                std::append_byte_slice(&mut r.meta, chunk[p:p + ki])
+                p = p + ki
+                r.meta_remaining = r.meta_remaining - k
+                r.offset = r.offset + k
+                if r.meta_remaining > 0 { return tar_step(TarEvent::NeedInput, n, 0, 0) }
+            }
+            let done = tar_meta_done(r)?
+            r.state = 3
+            continue
+        }
+        // States 0 (a header block) and 4 (a sparse extension block).
+        var code = 0
+        var extended = false
+        if len(r.block) == 0 && n - p >= 512 {
+            if r.state == 4 {
+                extended = chunk[p + 504] != 0
+                r.offset = r.offset + 512
+                code = 4
+            } else {
+                code = tar_header_block(r, chunk[p:p + 512])?
+            }
+            p = p + 512
+        } else {
+            let want = 512 - len(r.block)
+            var k = n - p
+            if k > want { k = want }
+            std::append_byte_slice(&mut r.block, chunk[p:p + k])
+            p = p + k
+            if len(r.block) < 512 { return tar_step(TarEvent::NeedInput, n, 0, 0) }
+            let blk = std::clone_bytes(&r.block)
+            r.block = seq_new()
+            if r.state == 4 {
+                extended = blk[504] != 0
+                r.offset = r.offset + 512
+                code = 4
+            } else {
+                code = tar_header_block(r, &blk)?
+            }
+        }
+        if code == 4 && !extended {
+            r.entry.data_offset = r.offset
+            r.state = 2
+            code = 1
+        }
+        if code == 1 { return tar_step(TarEvent::Header, p, 0, 0) }
+        if code == 2 { return tar_step(TarEvent::End, n, 0, 0) }
+    }
+    return tar_step(TarEvent::NeedInput, n, 0, 0)
+}
+
+/// Tell the reader the input has ended. `Ok(true)` when the end-of-archive marker was read; `Ok(false)` when the input stopped at a member boundary without it (some writers omit it; GNU tar accepts that silently for an empty tail and warns about a lone zero block); `Err(Truncated)` when it stopped inside a header, a member's data or its padding.
+pub fn tar_reader_finish(r: &mut TarReader) -> Result<bool, Error> {
+    if r.state == 5 { return Result::Ok(true) }
+    if r.state == 0 && len(r.block) == 0 { return Result::Ok(false) }
+    if r.state == 3 && r.skip == 0 { return Result::Ok(false) }
+    if r.state == 6 && r.skip == 0 { return Result::Ok(false) }
+    if r.state == 2 && r.remaining == 0 && r.skip == 0 { return Result::Ok(false) }
+    return Result::Err(Error::Truncated(r.offset + (len(r.block) as i64)))
+}
+
+/// A tar archive read from a buffer: its members in order, whether the end-of-archive marker was present (`complete`), and the pax global records in force at the end. A member's data is `data[e.data_offset:e.data_offset + e.size]` of the buffer it was read from.
+pub struct TarArchive {
+    entries: [TarEntry],
+    complete: bool,
+    global_keys: [bytes],
+    global_values: [bytes],
+}
+
+/// Read every member header of a tar archive held in memory. Truncation inside a member is `Err(Truncated)`; a missing end-of-archive marker is reported as `complete == false`.
+pub fn tar_read(data: &[u8], limits: &TarLimits) -> Result<TarArchive, Error> {
+    var r = tar_reader_new(limits)
+    var entries: [TarEntry] = seq_new()
+    var pos = 0
+    var going = true
+    while going {
+        let s = tar_reader_step(&mut r, data, pos)?
+        pos = s.next
+        match s.event {
+            NeedInput => { going = false }
+            Header => { push(entries, tar_entry_clone(&r.entry)) }
+            Data => { }
+            EntryEnd => { }
+            End => { going = false }
+        }
+    }
+    let complete = tar_reader_finish(&mut r)?
+    return Result::Ok(TarArchive {
+        entries: entries,
+        complete: complete,
+        global_keys: clone_list(&r.global_keys),
+        global_values: clone_list(&r.global_values),
+    })
+}
+
+/// The index of the last member named exactly `name` (later members replace earlier ones on extraction), or -1.
+pub fn tar_find(a: &TarArchive, name: &[u8]) -> i32 {
+    var found = -1
+    for i in 0..len(a.entries) {
+        let e = &a.entries[i]
+        if std::bytes_eq(&e.name, name) { found = i }
+    }
+    return found
+}
+
+/// Append the data of member `index` of an archive read by `tar_read` from `data`. False when the index is out of range or the data is not all in `data`.
+pub fn tar_entry_data(a: &TarArchive, index: i32, data: &[u8], out: &mut bytes) -> bool {
+    if index < 0 || index >= len(a.entries) { return false }
+    let off = a.entries[index].data_offset
+    let size = a.entries[index].size
+    if off < 0 || size < 0 || off + size > (len(data) as i64) { return false }
+    let o = off as i32
+    std::append_byte_slice(out, data[o:o + (size as i32)])
+    return true
+}
+
+// ------------------------------------------------------------ tar writer
+
+/// A streaming tar writer. Every call appends to an `out` buffer, which the caller may write out and empty between calls; the writer keeps only counters.
+///
+///   - `offset`: bytes produced so far.
+///   - `entries`: members written.
+///   - `record_blocks`: the archive is padded with zero blocks to a multiple of this many 512-byte blocks by `tar_finish` (default 20, the 10240-byte record of tar(1); set 1 for no extra padding).
+pub struct TarWriter {
+    offset: i64,
+    entries: i64,
+    record_blocks: i32,
+    remaining: i64,
+    pad: i64,
+    open: bool,
+    finished: bool,
+}
+
+/// A writer at the start of a new archive.
+pub fn tar_writer_new() -> TarWriter {
+    return TarWriter { offset: 0, entries: 0, record_blocks: 20, remaining: 0, pad: 0, open: false, finished: false }
+}
+
+fn put_octal(h: &mut bytes, at: i32, width: i32, value: i64) {
+    var v = value
+    var i = at + width - 2
+    while i >= at {
+        h[i] = (48 + (v & 7)) as u8
+        v = v >> 3
+        i = i - 1
+    }
+}
+
+fn put_field(h: &mut bytes, at: i32, width: i32, text: &[u8]) {
+    var n = len(text)
+    if n > width { n = width }
+    for i in 0..n {
+        h[at + i] = text[i]
+    }
+}
+
+// Where to cut `name` into a ustar prefix and name: the index of the `/`
+// between them, 0 when the name fits without a prefix, -1 when it cannot
+// be stored.
+fn ustar_split(name: &[u8]) -> i32 {
+    let n = len(name)
+    if n <= 100 { return 0 }
+    if n > 256 { return -1 }
+    var i = n - 101
+    if i < 1 { i = 1 }
+    while i <= 155 && i < n - 1 {
+        if name[i] == '/' { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+// At most `max` bytes of `src`, bytes above 127 replaced by `_`.
+fn ascii_trunc(src: &[u8], max: i32) -> bytes {
+    var out: bytes = seq_new()
+    var n = len(src)
+    if n > max { n = max }
+    for i in 0..n {
+        if src[i] >= 128 {
+            push(out, '_')
+        } else {
+            push(out, src[i])
+        }
+    }
+    return out
+}
+
+fn digits_of(n: i32) -> i32 {
+    var d = 1
+    var v = n
+    while v >= 10 {
+        v = v / 10
+        d = d + 1
+    }
+    return d
+}
+
+fn pax_record(px: &mut bytes, key: &[u8], value: &[u8]) {
+    let base = len(key) + len(value) + 3
+    var digits = 1
+    var total = base + digits
+    while digits_of(total) != digits {
+        digits = digits_of(total)
+        total = base + digits
+    }
+    std::append_i64_decimal(px, total as i64)
+    push(px, ' ')
+    std::append_bytes(px, key)
+    push(px, '=')
+    std::append_bytes(px, value)
+    push(px, '\n')
+}
+
+fn pax_record_str(px: &mut bytes, key: &str, value: &[u8]) {
+    let k = std::bytes_from_str(key)
+    pax_record(px, &k, value)
+}
+
+fn pax_record_int(px: &mut bytes, key: &str, value: i64) {
+    var v: bytes = seq_new()
+    std::append_i64_decimal(&mut v, value)
+    pax_record_str(px, key, &v)
+}
+
+// The pax text of a time: seconds, and a fraction when there is one.
+fn pax_time_text(sec: i64, nanos: i32) -> bytes {
+    var v: bytes = seq_new()
+    var s = sec
+    var f = nanos
+    if s < 0 && f > 0 {
+        s = s + 1
+        f = 1000000000 - f
+        if s == 0 { push(v, '-') }
+    }
+    std::append_i64_decimal(&mut v, s)
+    if f > 0 {
+        push(v, '.')
+        var div = 100000000
+        while f > 0 {
+            push(v, (48 + f / div) as u8)
+            f = f % div
+            div = div / 10
+        }
+    }
+    return v
+}
+
+fn tar_raw_header(out: &mut bytes, name: &[u8], prefix: &[u8], link: &[u8], flag: u8, mode: i64, uid: i64, gid: i64, size: i64, mtime: i64, uname: &[u8], gname: &[u8], device: bool, major: i64, minor: i64) {
+    var h = zeros(512)
+    put_field(&mut h, 0, 100, name)
+    put_octal(&mut h, 100, 8, mode)
+    put_octal(&mut h, 108, 8, uid)
+    put_octal(&mut h, 116, 8, gid)
+    put_octal(&mut h, 124, 12, size)
+    put_octal(&mut h, 136, 12, mtime)
+    h[156] = flag
+    put_field(&mut h, 157, 100, link)
+    h[257] = 'u'
+    h[258] = 's'
+    h[259] = 't'
+    h[260] = 'a'
+    h[261] = 'r'
+    h[263] = '0'
+    h[264] = '0'
+    put_field(&mut h, 265, 32, uname)
+    put_field(&mut h, 297, 32, gname)
+    if device {
+        put_octal(&mut h, 329, 8, major)
+        put_octal(&mut h, 337, 8, minor)
+    }
+    put_field(&mut h, 345, 155, prefix)
+    var sum: i64 = 0
+    for i in 0..512 {
+        if i >= 148 && i < 156 {
+            sum = sum + 32
+        } else {
+            sum = sum + (h[i] as i64)
+        }
+    }
+    put_octal(&mut h, 148, 7, sum)
+    h[155] = ' '
+    std::append_bytes(out, &h)
+}
+
+fn tar_flag_of(e: &TarEntry) -> Result<u8, Error> {
+    let k = kind_code(e.kind)
+    if k == 8 { return Result::Err(Error::Misuse(7)) }
+    if k == 9 {
+        let f = e.type_flag
+        if f == 0 || f == 'L' || f == 'K' || f == 'x' || f == 'g' || f == 'X' || f == 'S' {
+            return Result::Err(Error::Misuse(7))
+        }
+        return Result::Ok(f)
+    }
+    return Result::Ok((48 + k) as u8)
+}
+
+fn tar_write_header(e: &TarEntry, size: i64, out: &mut bytes) -> Result<bool, Error> {
+    let flag = tar_flag_of(e)?
+    var name = std::clone_bytes(&e.name)
+    if len(name) == 0 || has_nul(&name) || has_nul(&e.link_name) || has_nul(&e.uname) || has_nul(&e.gname) {
+        return Result::Err(Error::Misuse(6))
+    }
+    if flag == '5' && name[len(name) - 1] != '/' {
+        push(name, '/')
+    }
+    if size < 0 { return Result::Err(Error::Misuse(7)) }
+    if (flag == '1' || flag == '2') && len(e.link_name) == 0 {
+        return Result::Err(Error::Misuse(6))
+    }
+    let device = flag == '3' || flag == '4'
+    if device && (e.dev_major < 0 || e.dev_major > 2097151 || e.dev_minor < 0 || e.dev_minor > 2097151) {
+        return Result::Err(Error::Limit(8))
+    }
+    if e.mtime_nanos < 0 || e.mtime_nanos > 999999999 { return Result::Err(Error::Misuse(7)) }
+    var px: bytes = seq_new()
+    let split = ustar_split(&name)
+    var h_name: bytes = seq_new()
+    var h_prefix: bytes = seq_new()
+    if split < 0 || !is_ascii(&name) {
+        pax_record_str(&mut px, "path", &name)
+        h_name = ascii_trunc(&name, 100)
+    } else if split == 0 {
+        h_name = std::clone_bytes(&name)
+    } else {
+        h_prefix = std::clone_bytes(name[0:split])
+        h_name = std::clone_bytes(name[split + 1:len(name)])
+    }
+    var h_link = std::clone_bytes(&e.link_name)
+    if len(e.link_name) > 100 || !is_ascii(&e.link_name) {
+        pax_record_str(&mut px, "linkpath", &e.link_name)
+        h_link = ascii_trunc(&e.link_name, 100)
+    }
+    var h_size = size
+    if size >= 8589934592 {
+        pax_record_int(&mut px, "size", size)
+        h_size = 0
+    }
+    var h_uid = e.uid
+    if e.uid < 0 || e.uid > 2097151 {
+        pax_record_int(&mut px, "uid", e.uid)
+        h_uid = 0
+    }
+    var h_gid = e.gid
+    if e.gid < 0 || e.gid > 2097151 {
+        pax_record_int(&mut px, "gid", e.gid)
+        h_gid = 0
+    }
+    var h_uname = std::clone_bytes(&e.uname)
+    if len(e.uname) > 32 || !is_ascii(&e.uname) {
+        pax_record_str(&mut px, "uname", &e.uname)
+        h_uname = seq_new()
+    }
+    var h_gname = std::clone_bytes(&e.gname)
+    if len(e.gname) > 32 || !is_ascii(&e.gname) {
+        pax_record_str(&mut px, "gname", &e.gname)
+        h_gname = seq_new()
+    }
+    var h_mtime = e.mtime
+    if e.mtime < 0 || e.mtime >= 8589934592 || e.mtime_nanos != 0 {
+        let t = pax_time_text(e.mtime, e.mtime_nanos)
+        pax_record_str(&mut px, "mtime", &t)
+        if e.mtime < 0 || e.mtime >= 8589934592 { h_mtime = 0 }
+    }
+    for i in 0..len(e.pax_keys) {
+        let k = &e.pax_keys[i]
+        if len(k) == 0 || i >= len(e.pax_values) { return Result::Err(Error::Misuse(7)) }
+        for j in 0..len(k) {
+            if k[j] == '=' || k[j] == '\n' || k[j] == 0 { return Result::Err(Error::Misuse(7)) }
+        }
+        pax_record(&mut px, k, &e.pax_values[i])
+    }
+    let mode = e.mode & 2097151
+    let none: bytes = seq_new()
+    if len(px) > 0 {
+        // The extended header's own name: PaxHeaders/<last component>.
+        var base_end = len(name)
+        while base_end > 0 && name[base_end - 1] == '/' {
+            base_end = base_end - 1
+        }
+        var base_start = base_end
+        while base_start > 0 && name[base_start - 1] != '/' {
+            base_start = base_start - 1
+        }
+        var pname: bytes = seq_new()
+        std::append_str(&mut pname, "PaxHeaders/")
+        let tail = ascii_trunc(name[base_start:base_end], 89)
+        std::append_bytes(&mut pname, &tail)
+        tar_raw_header(out, &pname, &none, &none, 'x', 420, h_uid, h_gid, len(px) as i64, h_mtime, &h_uname, &h_gname, false, 0, 0)
+        std::append_bytes(out, &px)
+        append_zeros(out, pad_of(len(px) as i64) as i32)
+    }
+    tar_raw_header(out, &h_name, &h_prefix, &h_link, flag, mode, h_uid, h_gid, h_size, h_mtime, &h_uname, &h_gname, device, e.dev_major, e.dev_minor)
+    return Result::Ok(true)
+}
+
+/// Start a member whose data will be given in pieces: write the header for `e` with a data size of `size` bytes (`e.size` is ignored). A plain ustar header is written when every field fits; otherwise a pax extended header goes first (names over 100 bytes that do not split into a 155-byte prefix and 100-byte name at a `/`, non-ASCII names, sizes of 8 GiB or more, ids above 2097151, owner names over 32 bytes, negative or fractional mtimes, and any `e.pax_keys`). Follow with `tar_write` calls totalling exactly `size` bytes, then `tar_end`.
+pub fn tar_begin(w: &mut TarWriter, e: &TarEntry, size: i64, out: &mut bytes) -> Result<bool, Error> {
+    if w.finished { return Result::Err(Error::Misuse(5)) }
+    if w.open { return Result::Err(Error::Misuse(1)) }
+    let k = kind_code(e.kind)
+    if size != 0 && k >= 1 && k <= 6 { return Result::Err(Error::Misuse(7)) }
+    let before = len(out)
+    let ok = tar_write_header(e, size, out)?
+    w.offset = w.offset + ((len(out) - before) as i64)
+    w.remaining = size
+    w.pad = pad_of(size)
+    w.open = true
+    w.entries = w.entries + 1
+    return Result::Ok(true)
+}
+
+/// Append the next piece of the open member's data. `Err(Misuse(3))` if it would exceed the declared size.
+pub fn tar_write(w: &mut TarWriter, chunk: &[u8], out: &mut bytes) -> Result<bool, Error> {
+    if !w.open { return Result::Err(Error::Misuse(2)) }
+    let n = len(chunk) as i64
+    if n > w.remaining { return Result::Err(Error::Misuse(3)) }
+    std::append_bytes(out, chunk)
+    w.remaining = w.remaining - n
+    w.offset = w.offset + n
+    return Result::Ok(true)
+}
+
+/// Finish the open member: pad its data to a block boundary. `Err(Misuse(4))` if fewer bytes were written than declared.
+pub fn tar_end(w: &mut TarWriter, out: &mut bytes) -> Result<bool, Error> {
+    if !w.open { return Result::Err(Error::Misuse(2)) }
+    if w.remaining != 0 { return Result::Err(Error::Misuse(4)) }
+    append_zeros(out, w.pad as i32)
+    w.offset = w.offset + w.pad
+    w.pad = 0
+    w.open = false
+    return Result::Ok(true)
+}
+
+/// Write a whole member: the header for `e` and `data` (which must be empty for links, directories, devices and FIFOs).
+pub fn tar_add(w: &mut TarWriter, e: &TarEntry, data: &[u8], out: &mut bytes) -> Result<bool, Error> {
+    let a = tar_begin(w, e, len(data) as i64, out)?
+    let b = tar_write(w, data, out)?
+    return tar_end(w, out)
+}
+
+/// Write a regular file `name` holding `data`, with the default metadata of `tar_entry`.
+pub fn tar_add_file(w: &mut TarWriter, name: &[u8], data: &[u8], out: &mut bytes) -> Result<bool, Error> {
+    let e = tar_entry(name)
+    return tar_add(w, &e, data, out)
+}
+
+/// Write a directory member (mode 0755).
+pub fn tar_add_dir(w: &mut TarWriter, name: &[u8], out: &mut bytes) -> Result<bool, Error> {
+    let e = tar_dir_entry(name)
+    let none: bytes = seq_new()
+    return tar_add(w, &e, &none, out)
+}
+
+/// Write a symbolic link `name` pointing at `target`.
+pub fn tar_add_symlink(w: &mut TarWriter, name: &[u8], target: &[u8], out: &mut bytes) -> Result<bool, Error> {
+    let e = tar_symlink_entry(name, target)
+    let none: bytes = seq_new()
+    return tar_add(w, &e, &none, out)
+}
+
+/// Write a hard link `name` to the earlier member `target`.
+pub fn tar_add_hardlink(w: &mut TarWriter, name: &[u8], target: &[u8], out: &mut bytes) -> Result<bool, Error> {
+    let e = tar_hardlink_entry(name, target)
+    let none: bytes = seq_new()
+    return tar_add(w, &e, &none, out)
+}
+
+/// End the archive: two zero blocks, then zero blocks up to a multiple of `record_blocks`. Nothing can be added afterwards.
+pub fn tar_finish(w: &mut TarWriter, out: &mut bytes) -> Result<bool, Error> {
+    if w.finished { return Result::Err(Error::Misuse(5)) }
+    if w.open { return Result::Err(Error::Misuse(1)) }
+    append_zeros(out, 1024)
+    w.offset = w.offset + 1024
+    var record = w.record_blocks
+    if record < 1 { record = 1 }
+    if record > 65536 { record = 65536 }
+    let unit = (record as i64) * 512
+    let extra = (unit - (w.offset % unit)) % unit
+    append_zeros(out, extra as i32)
+    w.offset = w.offset + extra
+    w.finished = true
+    return Result::Ok(true)
+}
+
+// ------------------------------------------------------------ file helper
+
+fn fs_errno(e: fs::FsError) -> i64 {
+    match e {
+        InteriorNul => { return 22 }
+        Os(code) => { return code as i64 }
+    }
+}
+
+fn open_output(path: &[u8], overwrite: bool) -> Result<i32, Error> {
+    let p = std::clone_bytes(path)
+    if overwrite {
+        match fs::create_or_truncate_bytes(&p) {
+            Ok(f) => { return Result::Ok(fs::into_fd(f)) }
+            Err(e) => { return Result::Err(Error::Io(fs_errno(e))) }
+        }
+    }
+    match fs::create_file_bytes(&p) {
+        Ok(f) => { return Result::Ok(fs::into_fd(f)) }
+        Err(e) => { return Result::Err(Error::Io(fs_errno(e))) }
+    }
+}
+
+/// Write `data` to a new file at `path`, in a directory that already exists (Cave cannot create directories). With `overwrite` false the file is created exclusively: an existing name, a symbolic link included, is `Err(Io(17))`. With `overwrite` true an existing regular file is replaced and a symbolic link is followed. The caller decides whether `path` is safe: see `classify_path`.
+pub fn write_file(path: &[u8], data: &[u8], overwrite: bool) -> Result<bool, Error> {
+    let fd = open_output(path, overwrite)?
+    let ok = fs::write_all(fd, data)
+    let closed = fs::close_fd(fd)
+    if !ok || closed != 0 { return Result::Err(Error::Io(0)) }
+    return Result::Ok(true)
+}
+
+// ----------------------------------------------------------------- source
+
+/// A seekable input for the ZIP reader: "read N bytes at an offset" over a buffer in memory or an open file descriptor. `size` is its length in bytes.
+pub struct Source {
+    fd: i32,
+    owns_fd: bool,
+    data: bytes,
+    size: i64,
+    scratch: bytes,
+}
+
+/// A source over a buffer, which it takes.
+pub fn source_from_bytes(data: bytes) -> Source {
+    let n = len(data) as i64
+    return Source { fd: -1, owns_fd: false, data: data, size: n, scratch: seq_new() }
+}
+
+/// A source over an open, seekable file descriptor. The caller keeps the descriptor and closes it after the reader is done. `Err(Io(0))` if it cannot seek (a pipe).
+pub fn source_from_fd(fd: i32) -> Result<Source, Error> {
+    let size = fs::seek_fd(fd, 0, fs::seek_end())
+    if size < 0 { return Result::Err(Error::Io(0)) }
+    return Result::Ok(Source { fd: fd, owns_fd: false, data: seq_new(), size: size, scratch: seq_new() })
+}
+
+/// Open the regular file at `path` as a source. The source owns the descriptor: `source_close` (or `zip_close`) closes it.
+pub fn source_open(path: &[u8]) -> Result<Source, Error> {
+    let p = std::clone_bytes(path)
+    match fs::open_regular_file_bytes(&p) {
+        Ok(f) => {
+            let fd = fs::into_fd(f)
+            let size = fs::seek_fd(fd, 0, fs::seek_end())
+            if size < 0 {
+                let c = fs::close_fd(fd)
+                return Result::Err(Error::Io(0))
+            }
+            return Result::Ok(Source { fd: fd, owns_fd: true, data: seq_new(), size: size, scratch: seq_new() })
+        }
+        Err(e) => { return Result::Err(Error::Io(fs_errno(e))) }
+    }
+}
+
+/// Release a source, closing its descriptor if `source_open` opened it.
+pub fn source_close(s: Source) {
+    if s.owns_fd && s.fd >= 0 {
+        let c = fs::close_fd(s.fd)
+    }
+}
+
+/// Append exactly `n` bytes found at `offset` to `out`. `Err(Truncated(size))` when the range is not inside the source, `Err(Io)` when a seek or read fails.
+pub fn source_read_at(s: &mut Source, offset: i64, n: i32, out: &mut bytes) -> Result<bool, Error> {
+    if n < 0 || offset < 0 || offset > s.size || (n as i64) > s.size - offset {
+        return Result::Err(Error::Truncated(s.size))
+    }
+    if n == 0 { return Result::Ok(true) }
+    if s.fd < 0 {
+        let o = offset as i32
+        std::append_byte_slice(out, s.data[o:o + n])
+        return Result::Ok(true)
+    }
+    if fs::seek_fd(s.fd, offset, fs::seek_set()) != offset {
+        return Result::Err(Error::Io(0))
+    }
+    var want = 65536
+    if n <= 4096 { want = 4096 }
+    if len(s.scratch) != want {
+        s.scratch = zeros(want)
+    }
+    var left = n
+    while left > 0 {
+        let got = fs::read(s.fd, &mut s.scratch)
+        if got < 0 { return Result::Err(Error::Io(0)) }
+        if got == 0 { return Result::Err(Error::Truncated(s.size)) }
+        var take = got as i32
+        if take > left { take = left }
+        std::append_byte_slice(out, s.scratch[0:take])
+        left = left - take
+    }
+    return Result::Ok(true)
+}
+
+// ------------------------------------------------------------- zip reader
+
+/// One member of a ZIP archive, from the central directory.
+///
+///   - `name`: the member name as UTF-8: the stored bytes when the UTF-8 flag is set or they are ASCII, else the Info-ZIP Unicode Path extra field if present and valid, else decoded from CP437. `raw_name` is the stored bytes.
+///   - `comment`: the member comment, stored bytes.
+///   - `method`: 0 stored, 8 deflate; others cannot be extracted. `flags`: the general-purpose bit flags.
+///   - `crc32`, `compressed_size`, `size`: from the central directory (ZIP64 extra field applied).
+///   - `header_offset`: where the local header is in the source. `data_offset`: where the data is, or -1 until the local header has been checked.
+///   - `year` ... `second`: the MS-DOS modification time (local time of the writer; seconds are even).
+///   - `mtime`: seconds since 1970 UTC from an extended-timestamp extra field when `mtime_utc` is true; otherwise the MS-DOS time read as if it were UTC.
+///   - `made_by`: the version-made-by field (high byte 3 is Unix). `external_attrs`: the external attributes.
+///   - `unix_mode`: the Unix mode (type and permission bits) when made by Unix, else 0. `uid`, `gid`: from an Info-ZIP Unix extra field, else -1.
+///   - `is_dir`, `is_symlink`, `encrypted`, `utf8` (the UTF-8 flag), `zip64` (a ZIP64 extra field was used), `has_descriptor` (flag bit 3).
+///   - `extra`: the central extra field, raw.
+pub struct ZipEntry {
+    name: bytes,
+    raw_name: bytes,
+    comment: bytes,
+    method: i32,
+    flags: i32,
+    crc32: i64,
+    compressed_size: i64,
+    size: i64,
+    header_offset: i64,
+    data_offset: i64,
+    limit_offset: i64,
+    year: i32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    second: i32,
+    mtime: i64,
+    mtime_utc: bool,
+    made_by: i32,
+    version_needed: i32,
+    external_attrs: i64,
+    unix_mode: i32,
+    uid: i64,
+    gid: i64,
+    is_dir: bool,
+    is_symlink: bool,
+    encrypted: bool,
+    utf8: bool,
+    zip64: bool,
+    has_descriptor: bool,
+    extra: bytes,
+}
+
+/// Defences a ZIP reader applies when it opens an archive.
+///
+///   - `max_entries`: the most members (default 1048576).
+///   - `max_entry_size`, `max_total_size`: the largest declared uncompressed size of one member and of all together (default: no limit).
+///   - `max_ratio`: the largest declared uncompressed-to-compressed ratio of a member; 0 (the default) means no limit. DEFLATE cannot exceed 1032.
+///   - `max_central_size`: the largest central directory, which is held in memory (default 256 MiB).
+///   - `allow_overlap`: accept members whose bytes overlap (default false; overlapping members are how small archives expand to petabytes).
+pub struct ZipLimits {
+    max_entries: i64,
+    max_entry_size: i64,
+    max_total_size: i64,
+    max_ratio: i64,
+    max_central_size: i64,
+    allow_overlap: bool,
+}
+
+/// The default limits.
+pub fn zip_limits() -> ZipLimits {
+    return ZipLimits {
+        max_entries: 1048576,
+        max_entry_size: 9223372036854775807,
+        max_total_size: 9223372036854775807,
+        max_ratio: 0,
+        max_central_size: 268435456,
+        allow_overlap: false,
+    }
+}
+
+/// An open ZIP archive: its source, its members and what the end records said.
+///
+///   - `entries`: the members in central-directory order.
+///   - `comment`: the archive comment.
+///   - `zip64`: whether ZIP64 end records were used.
+///   - `prefix`: bytes in front of the archive (a self-extractor stub); all offsets have been adjusted by it.
+///   - `central_offset`, `central_size`: where the central directory is in the source.
+///   - `chunk`: how many compressed bytes `zip_stream_read` handles per call (default 16384; one call can append up to about 1032 times that).
+pub struct ZipReader {
+    source: Source,
+    entries: [ZipEntry],
+    comment: bytes,
+    zip64: bool,
+    prefix: i64,
+    central_offset: i64,
+    central_size: i64,
+    chunk: i32,
+}
+
+struct ZipEnd {
+    zip64: bool,
+    prefix: i64,
+    central_offset: i64,
+    central_size: i64,
+    count: i64,
+}
+
+fn cp437_table() -> [i32; 128] {
+    return [
+        199, 252, 233, 226, 228, 224, 229, 231, 234, 235, 232, 239, 238, 236, 196, 197,
+        201, 230, 198, 244, 246, 242, 251, 249, 255, 214, 220, 162, 163, 165, 8359, 402,
+        225, 237, 243, 250, 241, 209, 170, 186, 191, 8976, 172, 189, 188, 161, 171, 187,
+        9617, 9618, 9619, 9474, 9508, 9569, 9570, 9558, 9557, 9571, 9553, 9559, 9565, 9564, 9563, 9488,
+        9492, 9524, 9516, 9500, 9472, 9532, 9566, 9567, 9562, 9556, 9577, 9574, 9568, 9552, 9580, 9575,
+        9576, 9572, 9573, 9561, 9560, 9554, 9555, 9579, 9578, 9496, 9484, 9608, 9604, 9612, 9616, 9600,
+        945, 223, 915, 960, 931, 963, 181, 964, 934, 920, 937, 948, 8734, 966, 949, 8745,
+        8801, 177, 8805, 8804, 8992, 8993, 247, 8776, 176, 8729, 183, 8730, 8319, 178, 9632, 160
+    ]
+}
+
+/// Decode IBM code page 437 (the ZIP default for names without the UTF-8 flag) to UTF-8, appending to `out`. Bytes below 128 are ASCII.
+pub fn cp437_to_utf8(raw: &[u8], out: &mut bytes) {
+    let table = cp437_table()
+    for i in 0..len(raw) {
+        let c = raw[i]
+        if c < 128 {
+            push(out, c)
+        } else {
+            let cp = table[(c as i32) - 128]
+            if cp < 2048 {
+                push(out, (192 + (cp >> 6)) as u8)
+                push(out, (128 + (cp & 63)) as u8)
+            } else {
+                push(out, (224 + (cp >> 12)) as u8)
+                push(out, (128 + ((cp >> 6) & 63)) as u8)
+                push(out, (128 + (cp & 63)) as u8)
+            }
+        }
+    }
+}
+
+fn sig_at(b: &[u8], at: i32, c: u8, d: u8) -> bool {
+    return b[at] == 'P' && b[at + 1] == 'K' && b[at + 2] == c && b[at + 3] == d
+}
+
+// Find and read the end records. Fills `comment`.
+fn zip_find_end(src: &mut Source, comment: &mut bytes) -> Result<ZipEnd, Error> {
+    let size = src.size
+    if size < 22 { return Result::Err(Error::ZipNoEnd(size)) }
+    let tail_len = min_i64(size, 65578) as i32
+    let tail_start = size - (tail_len as i64)
+    var tail: bytes = seq_new()
+    let got = source_read_at(src, tail_start, tail_len, &mut tail)?
+    var exact = 0
+    var exact_at = -1
+    var loose_at = -1
+    var seen_at = -1
+    var multi_at = -1
+    var i = tail_len - 22
+    while i >= 0 {
+        if tail[i] == 'P' && sig_at(&tail, i, 5, 6) {
+            if seen_at < 0 { seen_at = i }
+            let clen = le16(&tail, i + 20)
+            if i + 22 + clen <= tail_len {
+                let pos = tail_start + (i as i64)
+                var plausible = false
+                if i >= 20 && sig_at(&tail, i - 20, 6, 7) {
+                    plausible = true
+                } else {
+                    let total = le16(&tail, i + 10) as i64
+                    let cd_size = le32(&tail, i + 12)
+                    let cd_off = le32(&tail, i + 16)
+                    plausible = cd_off + cd_size <= pos && total * 46 <= cd_size
+                }
+                if le16(&tail, i + 4) != 0 || le16(&tail, i + 6) != 0 || le16(&tail, i + 8) != le16(&tail, i + 10) {
+                    if plausible && multi_at < 0 { multi_at = i }
+                    plausible = false
+                }
+                if plausible {
+                    if i + 22 + clen == tail_len {
+                        exact = exact + 1
+                        if exact == 1 { exact_at = i }
+                        if exact == 2 { return Result::Err(Error::ZipAmbiguousEnd(pos)) }
+                    } else if loose_at < 0 {
+                        loose_at = i
+                    }
+                }
+            }
+        }
+        i = i - 1
+    }
+    var at = exact_at
+    if at < 0 { at = loose_at }
+    if at < 0 {
+        if multi_at >= 0 { return Result::Err(Error::ZipMultiDisk(tail_start + (multi_at as i64))) }
+        if seen_at >= 0 { return Result::Err(Error::ZipEnd(tail_start + (seen_at as i64))) }
+        return Result::Err(Error::ZipNoEnd(size))
+    }
+    let pos = tail_start + (at as i64)
+    let clen = le16(&tail, at + 20)
+    std::append_byte_slice(comment, tail[at + 22:at + 22 + clen])
+    var count = le16(&tail, at + 10) as i64
+    var cd_size = le32(&tail, at + 12)
+    var cd_off = le32(&tail, at + 16)
+    if !(at >= 20 && sig_at(&tail, at - 20, 6, 7)) {
+        let prefix = pos - cd_size - cd_off
+        return Result::Ok(ZipEnd { zip64: false, prefix: prefix, central_offset: cd_off + prefix, central_size: cd_size, count: count })
+    }
+    // ZIP64: the locator sits just before the end record.
+    let loc = at - 20
+    let loc_pos = pos - 20
+    if le32(&tail, loc + 4) != 0 || le32(&tail, loc + 16) > 1 {
+        return Result::Err(Error::ZipMultiDisk(loc_pos))
+    }
+    let stated = le64(&tail, loc + 8)
+    if stated < 0 || loc_pos < 56 { return Result::Err(Error::ZipEnd(loc_pos)) }
+    var rec: bytes = seq_new()
+    var rec_pos = stated
+    var found = false
+    if stated <= loc_pos - 56 {
+        let r1 = source_read_at(src, stated, 56, &mut rec)?
+        found = sig_at(&rec, 0, 6, 6)
+    }
+    if !found {
+        // Data in front of the archive shifts everything: look where the
+        // record must end.
+        rec = seq_new()
+        rec_pos = loc_pos - 56
+        let r2 = source_read_at(src, rec_pos, 56, &mut rec)?
+        if !sig_at(&rec, 0, 6, 6) { return Result::Err(Error::ZipEnd(loc_pos)) }
+    }
+    let rec_size = le64(&rec, 4)
+    if rec_size < 44 || rec_size > loc_pos - rec_pos - 12 { return Result::Err(Error::ZipEnd(rec_pos)) }
+    if le32(&rec, 16) != 0 || le32(&rec, 20) != 0 { return Result::Err(Error::ZipMultiDisk(rec_pos)) }
+    let here = le64(&rec, 24)
+    count = le64(&rec, 32)
+    cd_size = le64(&rec, 40)
+    cd_off = le64(&rec, 48)
+    if here != count { return Result::Err(Error::ZipMultiDisk(rec_pos)) }
+    if count < 0 || cd_size < 0 || cd_off < 0 { return Result::Err(Error::ZipEnd(rec_pos)) }
+    let prefix = rec_pos - stated
+    if cd_off > rec_pos || cd_size > rec_pos - cd_off || cd_off + prefix + cd_size != rec_pos {
+        return Result::Err(Error::ZipEnd(rec_pos))
+    }
+    return Result::Ok(ZipEnd { zip64: true, prefix: prefix, central_offset: cd_off + prefix, central_size: cd_size, count: count })
+}
+
+fn zip_blank_entry() -> ZipEntry {
+    return ZipEntry {
+        name: seq_new(),
+        raw_name: seq_new(),
+        comment: seq_new(),
+        method: 0,
+        flags: 0,
+        crc32: 0,
+        compressed_size: 0,
+        size: 0,
+        header_offset: 0,
+        data_offset: -1,
+        limit_offset: 0,
+        year: 1980,
+        month: 1,
+        day: 1,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        mtime: 0,
+        mtime_utc: false,
+        made_by: 0,
+        version_needed: 0,
+        external_attrs: 0,
+        unix_mode: 0,
+        uid: -1,
+        gid: -1,
+        is_dir: false,
+        is_symlink: false,
+        encrypted: false,
+        utf8: false,
+        zip64: false,
+        has_descriptor: false,
+        extra: seq_new(),
+    }
+}
+
+// Parse one central directory entry at `p` of `cd`. Returns the position
+// after it.
+fn zip_central_entry(cd: &[u8], p: i32, base: i64, prefix: i64, e: &mut ZipEntry) -> Result<i32, Error> {
+    let total = len(cd)
+    let at = base + (p as i64)
+    if total - p < 46 || !sig_at(cd, p, 1, 2) { return Result::Err(Error::ZipCentral(at)) }
+    let nlen = le16(cd, p + 28)
+    let xlen = le16(cd, p + 30)
+    let clen = le16(cd, p + 32)
+    if total - p - 46 < nlen + xlen + clen { return Result::Err(Error::ZipCentral(at)) }
+    e.made_by = le16(cd, p + 4)
+    e.version_needed = le16(cd, p + 6)
+    e.flags = le16(cd, p + 8)
+    e.method = le16(cd, p + 10)
+    let time = le16(cd, p + 12)
+    let date = le16(cd, p + 14)
+    e.crc32 = le32(cd, p + 16)
+    var csize = le32(cd, p + 20)
+    var usize = le32(cd, p + 24)
+    var disk = le16(cd, p + 34) as i64
+    e.external_attrs = le32(cd, p + 38)
+    var off = le32(cd, p + 42)
+    let name_at = p + 46
+    let extra_at = name_at + nlen
+    let comment_at = extra_at + xlen
+    e.raw_name = std::clone_bytes(cd[name_at:extra_at])
+    e.extra = std::clone_bytes(cd[extra_at:comment_at])
+    e.comment = std::clone_bytes(cd[comment_at:comment_at + clen])
+    e.second = (time & 31) * 2
+    e.minute = (time >> 5) & 63
+    e.hour = time >> 11
+    e.day = date & 31
+    e.month = (date >> 5) & 15
+    e.year = (date >> 9) + 1980
+    e.mtime = civil_to_unix(e.year, e.month, e.day, e.hour, e.minute, e.second)
+    e.encrypted = (e.flags & 1) != 0 || (e.flags & 64) != 0
+    e.has_descriptor = (e.flags & 8) != 0
+    e.utf8 = (e.flags & 2048) != 0
+    var unicode_path: bytes = seq_new()
+    var has_unicode_path = false
+    // Extra fields: (id, size, data)*. Trailing garbage is ignored.
+    var q = extra_at
+    while comment_at - q >= 4 {
+        let id = le16(cd, q)
+        let sz = le16(cd, q + 2)
+        let d = q + 4
+        if comment_at - d < sz { break }
+        if id == 1 {
+            var k = d
+            let end = d + sz
+            if usize == 4294967295 {
+                if end - k < 8 { return Result::Err(Error::ZipCentral(at)) }
+                usize = le64(cd, k)
+                k = k + 8
+            }
+            if csize == 4294967295 {
+                if end - k < 8 { return Result::Err(Error::ZipCentral(at)) }
+                csize = le64(cd, k)
+                k = k + 8
+            }
+            if off == 4294967295 {
+                if end - k < 8 { return Result::Err(Error::ZipCentral(at)) }
+                off = le64(cd, k)
+                k = k + 8
+            }
+            if disk == 65535 {
+                if end - k < 4 { return Result::Err(Error::ZipCentral(at)) }
+                disk = le32(cd, k)
+            }
+            e.zip64 = true
+        } else if id == 21589 {
+            // Extended timestamp: flags, then mtime if bit 0.
+            if sz >= 5 && (cd[d] & 1) != 0 {
+                var t = le32(cd, d + 1)
+                if t >= 2147483648 { t = t - 4294967296 }
+                e.mtime = t
+                e.mtime_utc = true
+            }
+        } else if id == 30837 {
+            // Info-ZIP new Unix: version, uid size, uid, gid size, gid.
+            if sz >= 3 && cd[d] == 1 {
+                let us = cd[d + 1] as i32
+                if us >= 1 && us <= 8 && sz >= 3 + us {
+                    var v: i64 = 0
+                    for j in 0..us {
+                        v = v | ((cd[d + 2 + j] as i64) << ((8 * j) as i64))
+                    }
+                    let gs = cd[d + 2 + us] as i32
+                    if gs >= 1 && gs <= 8 && sz >= 3 + us + gs {
+                        var g: i64 = 0
+                        for j in 0..gs {
+                            g = g | ((cd[d + 3 + us + j] as i64) << ((8 * j) as i64))
+                        }
+                        if v >= 0 && g >= 0 {
+                            e.uid = v
+                            e.gid = g
+                        }
+                    }
+                }
+            }
+        } else if id == 28789 {
+            // Info-ZIP Unicode Path: version, CRC-32 of the stored name, UTF-8.
+            if sz >= 5 && cd[d] == 1 {
+                if le32(cd, d + 1) == tuff::crc32(&e.raw_name) {
+                    unicode_path = std::clone_bytes(cd[d + 5:d + sz])
+                    has_unicode_path = is_utf8(unicode_path)
+                }
+            }
+        }
+        q = d + sz
+    }
+    if usize < 0 || csize < 0 || off < 0 { return Result::Err(Error::ZipCentral(at)) }
+    if disk != 0 { return Result::Err(Error::ZipMultiDisk(at)) }
+    e.size = usize
+    e.compressed_size = csize
+    if off > 4611686018427387904 - prefix { return Result::Err(Error::ZipCentral(at)) }
+    e.header_offset = off + prefix
+    if e.utf8 || is_ascii(&e.raw_name) {
+        e.name = std::clone_bytes(&e.raw_name)
+    } else if has_unicode_path {
+        e.name = unicode_path
+    } else {
+        var decoded: bytes = seq_new()
+        cp437_to_utf8(&e.raw_name, &mut decoded)
+        e.name = decoded
+    }
+    if (e.made_by >> 8) == 3 {
+        e.unix_mode = ((e.external_attrs >> 16) & 65535) as i32
+    }
+    let n = len(e.raw_name)
+    let type_bits = e.unix_mode & 61440
+    e.is_dir = (n > 0 && e.raw_name[n - 1] == '/') || type_bits == 16384
+    if type_bits == 0 && (e.external_attrs & 16) != 0 { e.is_dir = true }
+    e.is_symlink = type_bits == 40960
+    return Result::Ok(comment_at + clen)
+}
+
+fn zip_open_inner(src: &mut Source, limits: &ZipLimits, entries: &mut [ZipEntry], comment: &mut bytes) -> Result<ZipEnd, Error> {
+    let end = zip_find_end(src, comment)?
+    if end.prefix < 0 || end.central_offset < 0 || end.central_size < 0 || end.central_offset > src.size || end.central_size > src.size - end.central_offset {
+        return Result::Err(Error::ZipEnd(src.size))
+    }
+    if end.count > limits.max_entries { return Result::Err(Error::Limit(3)) }
+    if end.central_size > limits.max_central_size { return Result::Err(Error::Limit(6)) }
+    if end.central_size > 2147483000 { return Result::Err(Error::Limit(7)) }
+    if end.count > end.central_size / 46 { return Result::Err(Error::ZipEnd(end.central_offset)) }
+    var cd: bytes = seq_new()
+    let got = source_read_at(src, end.central_offset, end.central_size as i32, &mut cd)?
+    var p = 0
+    var total: i64 = 0
+    var offsets: [i64] = seq_new()
+    var k: i64 = 0
+    while k < end.count {
+        var e = zip_blank_entry()
+        p = zip_central_entry(&cd, p, end.central_offset, end.prefix, &mut e)?
+        if e.size > limits.max_entry_size { return Result::Err(Error::Limit(5)) }
+        if e.size > limits.max_total_size - total { return Result::Err(Error::Limit(4)) }
+        total = total + e.size
+        if limits.max_ratio > 0 && e.size > 0 {
+            if e.compressed_size == 0 || (e.compressed_size <= 9223372036854775807 / limits.max_ratio && e.size > e.compressed_size * limits.max_ratio) {
+                return Result::Err(Error::ZipRatio(k))
+            }
+        }
+        e.limit_offset = end.central_offset
+        push(offsets, e.header_offset)
+        push(entries, e)
+        k = k + 1
+    }
+    if p != len(cd) {
+        return Result::Err(Error::ZipCentral(end.central_offset + (p as i64)))
+    }
+    // Every member's header, name and data must end before the next
+    // member's header starts, and the last before the central directory.
+    var order = std::index_order(len(offsets))
+    std::sort_order_by_i64(&mut order, &offsets, false)
+    let count = len(order)
+    for j in 0..count {
+        let idx = order[j]
+        var limit = end.central_offset
+        if j + 1 < count { limit = offsets[order[j + 1]] }
+        let w = &mut entries[idx]
+        let needed = 30 + (len(w.raw_name) as i64)
+        if !limits.allow_overlap {
+            if w.header_offset > limit || needed > limit - w.header_offset || w.compressed_size > limit - w.header_offset - needed {
+                return Result::Err(Error::ZipOverlap(idx as i64))
+            }
+            w.limit_offset = limit
+        } else if w.header_offset > end.central_offset {
+            return Result::Err(Error::ZipCentral(end.central_offset))
+        }
+    }
+    return Result::Ok(end)
+}
+
+/// Open a ZIP archive: locate the End Of Central Directory record (and the ZIP64 records), read the central directory and apply `limits`. Member data is not read. The reader takes the source; on failure a descriptor that `source_open` opened is closed.
+///
+/// When several end records would fit, the one whose comment ends exactly at the end of the source is used; two of those are `ZipAmbiguousEnd`; with none, the last record that fits (trailing bytes after the archive are tolerated).
+pub fn zip_open(source: Source, limits: &ZipLimits) -> Result<ZipReader, Error> {
+    var src = source
+    var entries: [ZipEntry] = seq_new()
+    var comment: bytes = seq_new()
+    match zip_open_inner(&mut src, limits, &mut entries, &mut comment) {
+        Ok(end) => {
+            return Result::Ok(ZipReader {
+                source: src,
+                entries: entries,
+                comment: comment,
+                zip64: end.zip64,
+                prefix: end.prefix,
+                central_offset: end.central_offset,
+                central_size: end.central_size,
+                chunk: 16384,
+            })
+        }
+        Err(e) => {
+            source_close(src)
+            return Result::Err(e)
+        }
+    }
+}
+
+/// Open a ZIP archive held in memory (the buffer is taken).
+pub fn zip_open_bytes(data: bytes, limits: &ZipLimits) -> Result<ZipReader, Error> {
+    return zip_open(source_from_bytes(data), limits)
+}
+
+/// Open the ZIP archive in the file at `path`. Only the end records and the central directory are read into memory.
+pub fn zip_open_path(path: &[u8], limits: &ZipLimits) -> Result<ZipReader, Error> {
+    let s = source_open(path)?
+    return zip_open(s, limits)
+}
+
+/// Release a reader, closing its file if `source_open` or `zip_open_path` opened it.
+pub fn zip_close(z: ZipReader) {
+    if z.source.owns_fd && z.source.fd >= 0 {
+        let c = fs::close_fd(z.source.fd)
+    }
+}
+
+/// The index of the last member whose decoded `name` is exactly `name`, or -1.
+pub fn zip_find(z: &ZipReader, name: &[u8]) -> i32 {
+    var found = -1
+    for i in 0..len(z.entries) {
+        let e = &z.entries[i]
+        if std::bytes_eq(&e.name, name) { found = i }
+    }
+    return found
+}
+
+// Whether the data descriptor after a member's data matches the central
+// directory, in any of its four layouts.
+fn descriptor_ok(d: &[u8], crc: i64, csize: i64, usize: i64) -> bool {
+    let n = len(d)
+    for form in 0..4 {
+        var p = 0
+        var ok = true
+        if form < 2 {
+            if n < 4 || !sig_at(d, 0, 7, 8) { ok = false }
+            p = 4
+        }
+        var wide = 4
+        if form == 1 || form == 3 { wide = 8 }
+        if ok && n - p >= 4 + 2 * wide {
+            if le32(d, p) == crc {
+                if wide == 4 {
+                    if le32(d, p + 4) == (csize & 4294967295) && le32(d, p + 8) == (usize & 4294967295) && csize <= 4294967295 && usize <= 4294967295 {
+                        return true
+                    }
+                } else if le64(d, p + 4) == csize && le64(d, p + 12) == usize {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+/// Check member `index`'s local header against the central directory and return where its data starts. The name, method and encryption flag must agree; so must the CRC and sizes, unless the member has a data descriptor, in which case the descriptor after the data must agree; and the data must end before the next member begins. The result is remembered in `data_offset`. Extraction calls this itself.
+pub fn zip_data_offset(z: &mut ZipReader, index: i32) -> Result<i64, Error> {
+    if index < 0 || index >= len(z.entries) { return Result::Err(Error::ZipIndex(index as i64)) }
+    let known = z.entries[index].data_offset
+    if known >= 0 { return Result::Ok(known) }
+    let ix = index as i64
+    let at = z.entries[index].header_offset
+    let limit = z.entries[index].limit_offset
+    let csize = z.entries[index].compressed_size
+    let usize = z.entries[index].size
+    let crc = z.entries[index].crc32
+    let method = z.entries[index].method
+    let flags = z.entries[index].flags
+    var h: bytes = seq_new()
+    match source_read_at(&mut z.source, at, 30, &mut h) {
+        Ok(v) => { }
+        Err(e) => { return Result::Err(Error::ZipLocal(ix)) }
+    }
+    if !sig_at(&h, 0, 3, 4) { return Result::Err(Error::ZipLocal(ix)) }
+    let lflags = le16(&h, 6)
+    let nlen = le16(&h, 26)
+    let xlen = le16(&h, 28)
+    var rest: bytes = seq_new()
+    match source_read_at(&mut z.source, at + 30, nlen + xlen, &mut rest) {
+        Ok(v) => { }
+        Err(e) => { return Result::Err(Error::ZipLocal(ix)) }
+    }
+    {
+        let e = &z.entries[index]
+        if !std::bytes_eq(rest[0:nlen], &e.raw_name) { return Result::Err(Error::ZipMismatch(ix)) }
+    }
+    if le16(&h, 8) != method || ((lflags ^ flags) & 65) != 0 {
+        return Result::Err(Error::ZipMismatch(ix))
+    }
+    let data_at = at + 30 + ((nlen + xlen) as i64)
+    if data_at > limit || csize > limit - data_at { return Result::Err(Error::ZipOverlap(ix)) }
+    if (lflags & 8) == 0 {
+        var lcsize = le32(&h, 18)
+        var lusize = le32(&h, 22)
+        if lcsize == 4294967295 || lusize == 4294967295 {
+            // The local ZIP64 extra field: uncompressed, then compressed.
+            var q = nlen
+            let end = nlen + xlen
+            var found = false
+            while end - q >= 4 && !found {
+                let id = le16(&rest, q)
+                let sz = le16(&rest, q + 2)
+                if end - q - 4 < sz { break }
+                if id == 1 {
+                    var k = q + 4
+                    if lusize == 4294967295 && q + 4 + sz - k >= 8 {
+                        lusize = le64(&rest, k)
+                        k = k + 8
+                    }
+                    if lcsize == 4294967295 && q + 4 + sz - k >= 8 {
+                        lcsize = le64(&rest, k)
+                    }
+                    found = true
+                }
+                q = q + 4 + sz
+            }
+        }
+        if le32(&h, 14) != crc || lcsize != csize || lusize != usize {
+            return Result::Err(Error::ZipMismatch(ix))
+        }
+    } else {
+        let room = min_i64(limit - data_at - csize, 24) as i32
+        var d: bytes = seq_new()
+        match source_read_at(&mut z.source, data_at + csize, room, &mut d) {
+            Ok(v) => { }
+            Err(e) => { return Result::Err(Error::ZipDescriptor(ix)) }
+        }
+        if !descriptor_ok(&d, crc, csize, usize) { return Result::Err(Error::ZipDescriptor(ix)) }
+    }
+    z.entries[index].data_offset = data_at
+    return Result::Ok(data_at)
+}
+
+/// A member being extracted a piece at a time; see `zip_stream_open`. `produced` is the number of bytes extracted so far.
+pub struct ZipStream {
+    index: i32,
+    method: i32,
+    pos: i64,
+    remaining: i64,
+    produced: i64,
+    size: i64,
+    compressed_size: i64,
+    crc_expected: i64,
+    crc: tuff::Crc32,
+    inflater: tuff::Inflater,
+    done: bool,
+}
+
+/// Begin extracting member `index`. Encrypted members are `Err(ZipEncrypted)`, methods other than stored (0) and deflate (8) `Err(ZipMethod)`; the local header is checked as `zip_data_offset` does.
+pub fn zip_stream_open(z: &mut ZipReader, index: i32) -> Result<ZipStream, Error> {
+    if index < 0 || index >= len(z.entries) { return Result::Err(Error::ZipIndex(index as i64)) }
+    let method = z.entries[index].method
+    if z.entries[index].encrypted { return Result::Err(Error::ZipEncrypted(index as i64)) }
+    if method != 0 && method != 8 { return Result::Err(Error::ZipMethod(index as i64)) }
+    let csize = z.entries[index].compressed_size
+    let size = z.entries[index].size
+    if method == 0 && csize != size { return Result::Err(Error::ZipSize(index as i64)) }
+    let pos = zip_data_offset(z, index)?
+    return Result::Ok(ZipStream {
+        index: index,
+        method: method,
+        pos: pos,
+        remaining: csize,
+        produced: 0,
+        size: size,
+        compressed_size: csize,
+        crc_expected: z.entries[index].crc32,
+        crc: tuff::crc32_new(),
+        inflater: tuff::inflater_new(Format::Raw, size),
+        done: false,
+    })
+}
+
+/// Extract the next piece of a member, appending it to `out`: `Ok(true)` while there may be more, `Ok(false)` once the member is complete and nothing was appended. Each call reads at most `z.chunk` compressed bytes. The size and CRC-32 are verified when the last piece is produced, so an `Err` (`ZipData`, `ZipSize`, `ZipCrc`) can follow pieces already appended: do not trust output until the stream has ended.
+pub fn zip_stream_read(z: &mut ZipReader, s: &mut ZipStream, out: &mut bytes) -> Result<bool, Error> {
+    if s.done { return Result::Ok(false) }
+    let ix = s.index as i64
+    let before = len(out)
+    var chunk = z.chunk
+    if chunk < 1 { chunk = 1 }
+    let take = min_i64(s.remaining, chunk as i64) as i32
+    var finished = false
+    if s.method == 0 {
+        let got = source_read_at(&mut z.source, s.pos, take, out)?
+        s.pos = s.pos + (take as i64)
+        s.remaining = s.remaining - (take as i64)
+        s.produced = s.produced + (take as i64)
+        finished = s.remaining == 0
+    } else {
+        if take == 0 { return Result::Err(Error::ZipData(ix)) }
+        var inbuf: bytes = seq_new()
+        let got = source_read_at(&mut z.source, s.pos, take, &mut inbuf)?
+        s.pos = s.pos + (take as i64)
+        s.remaining = s.remaining - (take as i64)
+        match tuff::inflater_write(&mut s.inflater, &inbuf, out) {
+            Ok(done) => { finished = done }
+            Err(e) => {
+                match e {
+                    OutputLimit(at) => { return Result::Err(Error::ZipSize(ix)) }
+                    _ => { return Result::Err(Error::ZipData(ix)) }
+                }
+            }
+        }
+        s.produced = tuff::inflater_total_out(&s.inflater)
+        if finished {
+            if s.remaining != 0 || tuff::inflater_total_in(&s.inflater) != s.compressed_size {
+                return Result::Err(Error::ZipData(ix))
+            }
+        } else if s.remaining == 0 {
+            return Result::Err(Error::ZipData(ix))
+        }
+    }
+    let now = len(out)
+    if now > before {
+        tuff::crc32_update(&mut s.crc, out[before:now])
+    }
+    if finished {
+        if s.produced != s.size { return Result::Err(Error::ZipSize(ix)) }
+        if tuff::crc32_value(&s.crc) != s.crc_expected { return Result::Err(Error::ZipCrc(ix)) }
+        s.done = true
+        return Result::Ok(now > before)
+    }
+    return Result::Ok(true)
+}
+
+/// Extract member `index` whole, appending it to `out`. On an error `out` is left as it was. A member that would take `out` past 2147483647 bytes is `Err(Limit(7))`: stream it instead.
+pub fn zip_read_entry(z: &mut ZipReader, index: i32, out: &mut bytes) -> Result<bool, Error> {
+    var s = zip_stream_open(z, index)?
+    if s.size > 2147483647 - (len(out) as i64) { return Result::Err(Error::Limit(7)) }
+    var piece: bytes = seq_new()
+    while true {
+        let more = zip_stream_read(z, &mut s, &mut piece)?
+        if !more { break }
+    }
+    std::append_bytes(out, &piece)
+    return Result::Ok(true)
+}
+
+/// Extract member `index` to a new file at `path`, a piece at a time, and return the number of bytes written. The file is created as `write_file` creates it (`overwrite` false refuses an existing name); the directory must exist. If extraction fails the partial file is left behind for the caller to remove. Names in archives are untrusted: check `classify_path` before building `path` from one.
+pub fn zip_extract_to_path(z: &mut ZipReader, index: i32, path: &[u8], overwrite: bool) -> Result<i64, Error> {
+    var s = zip_stream_open(z, index)?
+    let fd = open_output(path, overwrite)?
+    var piece: bytes = seq_new()
+    var failed = false
+    var err = Error::Io(0)
+    var going = true
+    while going {
+        match zip_stream_read(z, &mut s, &mut piece) {
+            Ok(more) => { going = more }
+            Err(e) => {
+                err = e
+                failed = true
+                going = false
+            }
+        }
+        if len(piece) > 0 {
+            if !fs::write_all(fd, &piece) {
+                failed = true
+                going = false
+            }
+            piece = seq_new()
+        }
+    }
+    let closed = fs::close_fd(fd)
+    if failed { return Result::Err(err) }
+    if closed != 0 { return Result::Err(Error::Io(0)) }
+    return Result::Ok(s.produced)
+}
+
+// ------------------------------------------------------------- zip writer
+
+/// Settings for one member written by the ZIP writer.
+///
+///   - `method`: 8 to deflate (the default) or 0 to store. `zip_add` stores anyway when deflating would not make the data smaller.
+///   - `level`: the DEFLATE level, 0 to 9 (default 6).
+///   - `mode`: Unix permission bits (default 0644; directories written by `zip_add_dir` get 0755 unless you change the default). Type bits are added if absent.
+///   - `year`, `month`, `day`, `hour`, `minute`, `second`: the MS-DOS modification time (default 1980-01-01 00:00:00, the earliest it can hold; Cave has no clock). Years 1980 to 2107; odd seconds round down.
+///   - `mtime`, `has_mtime`: when `has_mtime` is set, an extended-timestamp extra field holding `mtime` (seconds since 1970 UTC) is written as well; `zip_options_set_time` sets both this and the civil fields.
+///   - `comment`: the member comment.
+///   - `zip64`: write this member with ZIP64 size fields. Needed only for `zip_begin` when the data may exceed 4 GB, which cannot be known when the header is written.
+pub struct ZipOptions {
+    method: i32,
+    level: i32,
+    mode: i32,
+    year: i32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    second: i32,
+    mtime: i64,
+    has_mtime: bool,
+    comment: bytes,
+    zip64: bool,
+}
+
+/// The defaults: deflate at level 6, mode 0644, 1980-01-01 00:00:00, no comment.
+pub fn zip_options() -> ZipOptions {
+    return ZipOptions {
+        method: 8,
+        level: 6,
+        mode: 420,
+        year: 1980,
+        month: 1,
+        day: 1,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        mtime: 0,
+        has_mtime: false,
+        comment: seq_new(),
+        zip64: false,
+    }
+}
+
+/// Set a member's time from seconds since 1970: the MS-DOS fields get the UTC civil time (clamped to 1980..2107) and an extended timestamp carries the exact value.
+pub fn zip_options_set_time(o: &mut ZipOptions, seconds: i64) {
+    var s = seconds
+    if s < 315532800 { s = 315532800 }
+    if s > 4354819199 { s = 4354819199 }
+    let c = unix_to_civil(s)
+    o.year = c.year
+    o.month = c.month
+    o.day = c.day
+    o.hour = c.hour
+    o.minute = c.minute
+    o.second = c.second
+    o.mtime = seconds
+    o.has_mtime = seconds >= -2147483648 && seconds <= 2147483647
+}
+
+/// A streaming ZIP writer. Every call appends to an `out` buffer, which the caller may write out and empty between calls: the writer never seeks, and keeps only the central directory (about 50 bytes plus the name per member) until `zip_finish`.
+///
+///   - `offset`: bytes produced so far.
+///   - `count`: members written.
+///   - `force_zip64`: write every member and the end records in ZIP64 form even though nothing needs it (for testing readers). ZIP64 is otherwise used exactly where a count, size or offset does not fit the classic fields.
+///   - `comment`: the archive comment (at most 65535 bytes), written by `zip_finish`.
+pub struct ZipWriter {
+    offset: i64,
+    count: i64,
+    force_zip64: bool,
+    comment: bytes,
+    central: bytes,
+    open: bool,
+    finished: bool,
+    cur_name: bytes,
+    cur_comment: bytes,
+    cur_flags: i32,
+    cur_method: i32,
+    cur_time: i32,
+    cur_date: i32,
+    cur_attrs: i64,
+    cur_offset: i64,
+    cur_zip64: bool,
+    cur_mtime: i64,
+    cur_has_mtime: bool,
+    cur_csize: i64,
+    cur_usize: i64,
+    crc: tuff::Crc32,
+    deflater: tuff::Deflater,
+}
+
+/// A writer at the start of a new archive.
+pub fn zip_writer_new() -> ZipWriter {
+    return ZipWriter {
+        offset: 0,
+        count: 0,
+        force_zip64: false,
+        comment: seq_new(),
+        central: seq_new(),
+        open: false,
+        finished: false,
+        cur_name: seq_new(),
+        cur_comment: seq_new(),
+        cur_flags: 0,
+        cur_method: 0,
+        cur_time: 0,
+        cur_date: 0,
+        cur_attrs: 0,
+        cur_offset: 0,
+        cur_zip64: false,
+        cur_mtime: 0,
+        cur_has_mtime: false,
+        cur_csize: 0,
+        cur_usize: 0,
+        crc: tuff::crc32_new(),
+        deflater: tuff::deflater_new(Format::Raw, 0),
+    }
+}
+
+fn put_sig(out: &mut bytes, c: u8, d: u8) {
+    push(out, 'P')
+    push(out, 'K')
+    push(out, c)
+    push(out, d)
+}
+
+fn dos_time_ok(o: &ZipOptions) -> bool {
+    return o.year >= 1980 && o.year <= 2107 && o.month >= 1 && o.month <= 12 && o.day >= 1 && o.day <= 31 && o.hour >= 0 && o.hour <= 23 && o.minute >= 0 && o.minute <= 59 && o.second >= 0 && o.second <= 59
+}
+
+fn zip_local_header(out: &mut bytes, name: &[u8], flags: i32, method: i32, time: i32, date: i32, crc: i64, csize: i64, usize: i64, zip64: bool, has_mtime: bool, mtime: i64) {
+    put_sig(out, 3, 4)
+    if zip64 {
+        put16(out, 45)
+    } else {
+        put16(out, 20)
+    }
+    put16(out, flags)
+    put16(out, method)
+    put16(out, time)
+    put16(out, date)
+    put32(out, crc)
+    if zip64 {
+        put32(out, 4294967295)
+        put32(out, 4294967295)
+    } else {
+        put32(out, csize)
+        put32(out, usize)
+    }
+    put16(out, len(name))
+    var xlen = 0
+    if zip64 { xlen = xlen + 20 }
+    if has_mtime { xlen = xlen + 9 }
+    put16(out, xlen)
+    std::append_bytes(out, name)
+    if zip64 {
+        put16(out, 1)
+        put16(out, 16)
+        put64(out, usize)
+        put64(out, csize)
+    }
+    if has_mtime {
+        put16(out, 21589)
+        put16(out, 5)
+        push(out, 1)
+        put32(out, mtime & 4294967295)
+    }
+}
+
+fn zip_central_record(rec: &mut bytes, name: &[u8], comment: &[u8], flags: i32, method: i32, time: i32, date: i32, crc: i64, csize: i64, usize: i64, offset: i64, attrs: i64, force64: bool, has_mtime: bool, mtime: i64) {
+    let wide = force64 || csize >= 4294967295 || usize >= 4294967295 || offset >= 4294967295
+    put_sig(rec, 1, 2)
+    if wide {
+        put16(rec, 813)
+        put16(rec, 45)
+    } else {
+        put16(rec, 788)
+        put16(rec, 20)
+    }
+    put16(rec, flags)
+    put16(rec, method)
+    put16(rec, time)
+    put16(rec, date)
+    put32(rec, crc)
+    if wide {
+        put32(rec, 4294967295)
+        put32(rec, 4294967295)
+    } else {
+        put32(rec, csize)
+        put32(rec, usize)
+    }
+    put16(rec, len(name))
+    var xlen = 0
+    if wide { xlen = xlen + 28 }
+    if has_mtime { xlen = xlen + 9 }
+    put16(rec, xlen)
+    put16(rec, len(comment))
+    put16(rec, 0)
+    put16(rec, 0)
+    put32(rec, attrs)
+    if wide {
+        put32(rec, 4294967295)
+    } else {
+        put32(rec, offset)
+    }
+    std::append_bytes(rec, name)
+    if wide {
+        put16(rec, 1)
+        put16(rec, 24)
+        put64(rec, usize)
+        put64(rec, csize)
+        put64(rec, offset)
+    }
+    if has_mtime {
+        put16(rec, 21589)
+        put16(rec, 5)
+        push(rec, 1)
+        put32(rec, mtime & 4294967295)
+    }
+    std::append_bytes(rec, comment)
+}
+
+// Validate and record the header fields of a new member in `w.cur_*`.
+// `kind`: 0 file, 1 directory, 2 symbolic link.
+fn zip_prepare(w: &mut ZipWriter, name: &[u8], o: &ZipOptions, kind: i32) -> Result<bool, Error> {
+    if w.finished { return Result::Err(Error::Misuse(5)) }
+    if w.open { return Result::Err(Error::Misuse(1)) }
+    var nm = std::clone_bytes(name)
+    if len(nm) == 0 || has_nul(&nm) { return Result::Err(Error::Misuse(6)) }
+    if kind == 1 && nm[len(nm) - 1] != '/' { push(nm, '/') }
+    if len(nm) > 65535 || len(o.comment) > 65535 { return Result::Err(Error::Limit(8)) }
+    if !dos_time_ok(o) || (o.method != 0 && o.method != 8) || o.mode < 0 || o.mode > 65535 {
+        return Result::Err(Error::Misuse(7))
+    }
+    if len(w.central) > 2000000000 { return Result::Err(Error::Limit(7)) }
+    var flags = 0
+    if !is_ascii(&nm) && is_utf8(nm) { flags = 2048 }
+    if !is_ascii(&o.comment) {
+        let c = std::clone_bytes(&o.comment)
+        if is_utf8(c) && (flags == 2048 || is_ascii(&nm)) { flags = 2048 }
+    }
+    var mode = o.mode
+    if (mode & 61440) == 0 {
+        if kind == 1 {
+            mode = mode | 16384
+        } else if kind == 2 {
+            mode = mode | 40960
+        } else {
+            mode = mode | 32768
+        }
+    }
+    var attrs = (mode as i64) << 16
+    if kind == 1 { attrs = attrs | 16 }
+    w.cur_name = nm
+    w.cur_comment = std::clone_bytes(&o.comment)
+    w.cur_flags = flags
+    w.cur_method = o.method
+    w.cur_time = (o.hour << 11) | (o.minute << 5) | (o.second / 2)
+    w.cur_date = ((o.year - 1980) << 9) | (o.month << 5) | o.day
+    w.cur_attrs = attrs
+    w.cur_offset = w.offset
+    w.cur_zip64 = w.force_zip64 || o.zip64
+    w.cur_mtime = o.mtime
+    w.cur_has_mtime = o.has_mtime && o.mtime >= -2147483648 && o.mtime <= 2147483647
+    w.cur_csize = 0
+    w.cur_usize = 0
+    return Result::Ok(true)
+}
+
+// Add the central directory record of the member described by `w.cur_*`.
+fn zip_commit(w: &mut ZipWriter, crc: i64) {
+    var rec: bytes = seq_new()
+    zip_central_record(&mut rec, &w.cur_name, &w.cur_comment, w.cur_flags, w.cur_method, w.cur_time, w.cur_date, crc, w.cur_csize, w.cur_usize, w.cur_offset, w.cur_attrs, w.cur_zip64, w.cur_has_mtime, w.cur_mtime)
+    std::append_bytes(&mut w.central, &rec)
+    w.count = w.count + 1
+}
+
+fn zip_add_kind(w: &mut ZipWriter, name: &[u8], data: &[u8], o: &ZipOptions, kind: i32, out: &mut bytes) -> Result<bool, Error> {
+    let ok = zip_prepare(w, name, o, kind)?
+    let n = len(data)
+    let crc = tuff::crc32(data)
+    var packed: bytes = seq_new()
+    var method = 0
+    if o.method == 8 && n > 0 && kind == 0 {
+        tuff::deflate(data, o.level, &mut packed)
+        if len(packed) < n { method = 8 }
+    }
+    w.cur_method = method
+    w.cur_usize = n as i64
+    w.cur_csize = n as i64
+    if method == 8 { w.cur_csize = len(packed) as i64 }
+    let before = len(out)
+    zip_local_header(out, &w.cur_name, w.cur_flags, method, w.cur_time, w.cur_date, crc, w.cur_csize, w.cur_usize, w.cur_zip64, w.cur_has_mtime, w.cur_mtime)
+    if method == 8 {
+        std::append_bytes(out, &packed)
+    } else {
+        std::append_bytes(out, data)
+    }
+    w.offset = w.offset + ((len(out) - before) as i64)
+    zip_commit(w, crc)
+    return Result::Ok(true)
+}
+
+/// Write a whole member `name` holding `data`. The sizes and CRC-32 go in the local header (no data descriptor). A name that is not ASCII gets the UTF-8 flag if it is valid UTF-8 and is otherwise stored as given (readers will take it as CP437).
+pub fn zip_add(w: &mut ZipWriter, name: &[u8], data: &[u8], o: &ZipOptions, out: &mut bytes) -> Result<bool, Error> {
+    return zip_add_kind(w, name, data, o, 0, out)
+}
+
+/// Write a directory member: `name` with a trailing `/` added if missing, no data. With `o.mode` left at the default 0644 the directory gets 0755.
+pub fn zip_add_dir(w: &mut ZipWriter, name: &[u8], o: &ZipOptions, out: &mut bytes) -> Result<bool, Error> {
+    let none: bytes = seq_new()
+    if o.mode == 420 {
+        var d = zip_options()
+        d.mode = 493
+        d.year = o.year
+        d.month = o.month
+        d.day = o.day
+        d.hour = o.hour
+        d.minute = o.minute
+        d.second = o.second
+        d.mtime = o.mtime
+        d.has_mtime = o.has_mtime
+        d.comment = std::clone_bytes(&o.comment)
+        d.zip64 = o.zip64
+        return zip_add_kind(w, name, &none, &d, 1, out)
+    }
+    return zip_add_kind(w, name, &none, o, 1, out)
+}
+
+/// Write a symbolic link as Info-ZIP does: a stored member whose data is `target` and whose Unix mode has the link type (permission bits 0777).
+pub fn zip_add_symlink(w: &mut ZipWriter, name: &[u8], target: &[u8], o: &ZipOptions, out: &mut bytes) -> Result<bool, Error> {
+    var d = zip_options()
+    d.mode = 41471
+    d.method = 0
+    d.year = o.year
+    d.month = o.month
+    d.day = o.day
+    d.hour = o.hour
+    d.minute = o.minute
+    d.second = o.second
+    d.mtime = o.mtime
+    d.has_mtime = o.has_mtime
+    d.comment = std::clone_bytes(&o.comment)
+    d.zip64 = o.zip64
+    return zip_add_kind(w, name, target, &d, 2, out)
+}
+
+/// Start a member whose data will be given in pieces with `zip_write`, then `zip_end`. The sizes and CRC-32 are not known yet, so the member is written with a data descriptor (flag bit 3). Without `o.zip64` (or `force_zip64`) the member can hold at most 4000000000 bytes.
+pub fn zip_begin(w: &mut ZipWriter, name: &[u8], o: &ZipOptions, out: &mut bytes) -> Result<bool, Error> {
+    let ok = zip_prepare(w, name, o, 0)?
+    w.cur_flags = w.cur_flags | 8
+    let before = len(out)
+    zip_local_header(out, &w.cur_name, w.cur_flags, w.cur_method, w.cur_time, w.cur_date, 0, 0, 0, w.cur_zip64, w.cur_has_mtime, w.cur_mtime)
+    w.offset = w.offset + ((len(out) - before) as i64)
+    tuff::crc32_reset(&mut w.crc)
+    if w.cur_method == 8 {
+        w.deflater = tuff::deflater_new(Format::Raw, o.level)
+    }
+    w.open = true
+    return Result::Ok(true)
+}
+
+/// Append the next piece of the open member's data (compressed as it goes). `Err(Limit(8))`, before anything is written, if the member would pass 4000000000 bytes without ZIP64.
+pub fn zip_write(w: &mut ZipWriter, chunk: &[u8], out: &mut bytes) -> Result<bool, Error> {
+    if !w.open { return Result::Err(Error::Misuse(2)) }
+    let n = len(chunk) as i64
+    if !w.cur_zip64 && w.cur_usize + n > 4000000000 { return Result::Err(Error::Limit(8)) }
+    tuff::crc32_update(&mut w.crc, chunk)
+    let before = len(out)
+    if w.cur_method == 8 {
+        tuff::deflater_write(&mut w.deflater, chunk, out)
+    } else {
+        std::append_bytes(out, chunk)
+    }
+    let made = (len(out) - before) as i64
+    w.cur_usize = w.cur_usize + n
+    w.cur_csize = w.cur_csize + made
+    w.offset = w.offset + made
+    return Result::Ok(true)
+}
+
+/// Finish the open member: flush the compressor and write the data descriptor (with its signature; 8-byte sizes when the member is ZIP64).
+pub fn zip_end(w: &mut ZipWriter, out: &mut bytes) -> Result<bool, Error> {
+    if !w.open { return Result::Err(Error::Misuse(2)) }
+    let before = len(out)
+    if w.cur_method == 8 {
+        tuff::deflater_finish(&mut w.deflater, out)
+        w.cur_csize = w.cur_csize + ((len(out) - before) as i64)
+    }
+    let crc = tuff::crc32_value(&w.crc)
+    put_sig(out, 7, 8)
+    put32(out, crc)
+    if w.cur_zip64 {
+        put64(out, w.cur_csize)
+        put64(out, w.cur_usize)
+    } else {
+        put32(out, w.cur_csize)
+        put32(out, w.cur_usize)
+    }
+    w.offset = w.offset + ((len(out) - before) as i64)
+    w.open = false
+    zip_commit(w, crc)
+    return Result::Ok(true)
+}
+
+/// End the archive: write the central directory, the ZIP64 end record and locator when needed (65535 or more members, or a directory size or offset that does not fit 32 bits, or `force_zip64`), and the end record with the comment. Nothing can be added afterwards.
+pub fn zip_finish(w: &mut ZipWriter, out: &mut bytes) -> Result<bool, Error> {
+    if w.finished { return Result::Err(Error::Misuse(5)) }
+    if w.open { return Result::Err(Error::Misuse(1)) }
+    if len(w.comment) > 65535 { return Result::Err(Error::Limit(8)) }
+    let cd_off = w.offset
+    let cd_size = len(w.central) as i64
+    std::append_bytes(out, &w.central)
+    w.central = seq_new()
+    let wide = w.force_zip64 || w.count >= 65535 || cd_size >= 4294967295 || cd_off >= 4294967295
+    var total = cd_size
+    if wide {
+        put_sig(out, 6, 6)
+        put64(out, 44)
+        put16(out, 813)
+        put16(out, 45)
+        put32(out, 0)
+        put32(out, 0)
+        put64(out, w.count)
+        put64(out, w.count)
+        put64(out, cd_size)
+        put64(out, cd_off)
+        put_sig(out, 6, 7)
+        put32(out, 0)
+        put64(out, cd_off + cd_size)
+        put32(out, 1)
+        total = total + 76
+    }
+    put_sig(out, 5, 6)
+    put16(out, 0)
+    put16(out, 0)
+    put16(out, min_i64(w.count, 65535) as i32)
+    put16(out, min_i64(w.count, 65535) as i32)
+    put32(out, min_i64(cd_size, 4294967295))
+    put32(out, min_i64(cd_off, 4294967295))
+    put16(out, len(w.comment))
+    std::append_bytes(out, &w.comment)
+    w.offset = w.offset + total + 22 + (len(w.comment) as i64)
+    w.finished = true
+    return Result::Ok(true)
+}
+
+// -------------------------------------------------------------- extraction
+
+/// What an extractor did: regular files written, their bytes, and members skipped because Cave cannot create them (directories, which must already exist, and links, devices, FIFOs, sparse and unknown entries).
+pub struct ExtractReport {
+    files: i64,
+    bytes: i64,
+    skipped: i64,
+}
+
+/// Append the path where member `name` goes under the directory `dir` (empty for the current directory) and return true; return false, appending nothing, when `classify_path(name)` is not `Safe` or nothing is left of the name. Empty and `.` components are dropped and `\` is kept as an ordinary byte, so `./a//b/` under `out` gives `out/a/b`.
+pub fn extract_path(dir: &[u8], name: &[u8], out: &mut bytes) -> bool {
+    if !is_safe_path(name) { return false }
+    var joined: bytes = seq_new()
+    let n = len(name)
+    var start = 0
+    for i in 0..n + 1 {
+        if i == n || name[i] == '/' {
+            let w = i - start
+            if w > 0 && !(w == 1 && name[start] == '.') {
+                if len(joined) > 0 { push(joined, '/') }
+                std::append_byte_slice(&mut joined, name[start:i])
+            }
+            start = i + 1
+        }
+    }
+    if len(joined) == 0 { return false }
+    let d = len(dir)
+    if d > 0 {
+        std::append_bytes(out, dir)
+        if dir[d - 1] != '/' { push(out, '/') }
+    }
+    std::append_bytes(out, &joined)
+    return true
+}
+
+/// A streaming tar extractor: feed it the archive in chunks of any size (after gzip decompression, if any) and it writes each regular file under `dir`, holding no member data in memory. Members are checked one at a time, so files before a refused member have already been written.
+///
+///   - `report`: what has been done so far.
+///   - `reader`: the underlying `TarReader` (its `entry` is the member being written).
+pub struct TarExtractor {
+    reader: TarReader,
+    report: ExtractReport,
+    dir: bytes,
+    overwrite: bool,
+    fd: i32,
+    index: i64,
+}
+
+/// An extractor that writes into the existing directory `dir` (empty for the current directory). With `overwrite` false every file is created exclusively, so an existing name, a symbolic link included, is `Err(Io(17))`; with `overwrite` true an existing regular file is replaced.
+pub fn tar_extractor_new(dir: &[u8], overwrite: bool, limits: &TarLimits) -> TarExtractor {
+    return TarExtractor {
+        reader: tar_reader_new(limits),
+        report: ExtractReport { files: 0, bytes: 0, skipped: 0 },
+        dir: std::clone_bytes(dir),
+        overwrite: overwrite,
+        fd: -1,
+        index: -1,
+    }
+}
+
+fn tar_extract_header(x: &mut TarExtractor) -> Result<bool, Error> {
+    x.index = x.index + 1
+    let idx = x.index
+    let k = kind_code(x.reader.entry.kind)
+    var path: bytes = seq_new()
+    var ok = false
+    {
+        let e = &x.reader.entry
+        if !is_safe_path(&e.name) { return Result::Err(Error::UnsafePath(idx)) }
+        if k == 0 || k == 7 {
+            ok = extract_path(&x.dir, &e.name, &mut path)
+        }
+    }
+    if k != 0 && k != 7 {
+        x.report.skipped = x.report.skipped + 1
+        return Result::Ok(true)
+    }
+    if !ok { return Result::Err(Error::UnsafePath(idx)) }
+    let ow = x.overwrite
+    x.fd = open_output(&path, ow)?
+    x.report.files = x.report.files + 1
+    return Result::Ok(true)
+}
+
+fn tar_extract_close(x: &mut TarExtractor) -> Result<bool, Error> {
+    if x.fd >= 0 {
+        let c = fs::close_fd(x.fd)
+        x.fd = -1
+        if c != 0 { return Result::Err(Error::Io(0)) }
+    }
+    return Result::Ok(true)
+}
+
+/// Extract from the next piece of the archive. `Ok(true)` once the end-of-archive marker has been read (later chunks are ignored). After an `Err` the extractor must not be used again; its open file, if any, has been closed.
+pub fn tar_extract_chunk(x: &mut TarExtractor, chunk: &[u8]) -> Result<bool, Error> {
+    match tar_extract_chunk_inner(x, chunk) {
+        Ok(done) => { return Result::Ok(done) }
+        Err(e) => {
+            let c = tar_extract_close(x)
+            return Result::Err(e)
+        }
+    }
+}
+
+fn tar_extract_chunk_inner(x: &mut TarExtractor, chunk: &[u8]) -> Result<bool, Error> {
+    var pos = 0
+    while true {
+        let s = tar_reader_step(&mut x.reader, chunk, pos)?
+        pos = s.next
+        let ev = tar_event_code(s.event)
+        if ev == 0 { return Result::Ok(false) }
+        if ev == 4 { return Result::Ok(true) }
+        if ev == 1 {
+            let h = tar_extract_header(x)?
+        } else if ev == 2 {
+            if x.fd >= 0 {
+                if !fs::write_all(x.fd, chunk[s.start:s.end]) { return Result::Err(Error::Io(0)) }
+                x.report.bytes = x.report.bytes + ((s.end - s.start) as i64)
+            }
+        } else {
+            let c = tar_extract_close(x)?
+        }
+    }
+    return Result::Ok(false)
+}
+
+/// The input has ended: check that the archive was complete (as `tar_reader_finish` does; a missing end-of-archive marker is accepted) and return the report.
+pub fn tar_extract_finish(x: &mut TarExtractor) -> Result<ExtractReport, Error> {
+    let c = tar_extract_close(x)?
+    let complete = tar_reader_finish(&mut x.reader)?
+    return Result::Ok(ExtractReport { files: x.report.files, bytes: x.report.bytes, skipped: x.report.skipped })
+}
+
+/// Extract a whole tar archive held in memory into the existing directory `dir`. Every member name is checked before anything is written: one that is not `Safe` is `Err(UnsafePath(index))` and no file is created. Regular files are written as `tar_extractor_new` describes; link targets are not followed or created.
+pub fn tar_extract(data: &[u8], dir: &[u8], overwrite: bool, limits: &TarLimits) -> Result<ExtractReport, Error> {
+    let a = tar_read(data, limits)?
+    for i in 0..len(a.entries) {
+        let e = &a.entries[i]
+        if !is_safe_path(&e.name) { return Result::Err(Error::UnsafePath(i as i64)) }
+    }
+    var x = tar_extractor_new(dir, overwrite, limits)
+    let done = tar_extract_chunk(&mut x, data)?
+    return tar_extract_finish(&mut x)
+}
+
+/// Extract every member of a ZIP archive into the existing directory `dir`, streaming each one with its CRC-32 and size checked. Every name (the decoded `name` and the stored `raw_name`) is checked before anything is written: one that is not `Safe` is `Err(UnsafePath(index))` and no file is created. Directories and symbolic links are skipped; `overwrite` is as for `tar_extractor_new`.
+pub fn zip_extract_all(z: &mut ZipReader, dir: &[u8], overwrite: bool) -> Result<ExtractReport, Error> {
+    let count = len(z.entries)
+    var paths: [bytes] = seq_new()
+    for i in 0..count {
+        var p: bytes = seq_new()
+        {
+            let e = &z.entries[i]
+            if !is_safe_path(&e.name) || !is_safe_path(&e.raw_name) { return Result::Err(Error::UnsafePath(i as i64)) }
+            if !e.is_dir && !e.is_symlink {
+                if !extract_path(dir, &e.name, &mut p) { return Result::Err(Error::UnsafePath(i as i64)) }
+            }
+        }
+        push(paths, p)
+    }
+    var report = ExtractReport { files: 0, bytes: 0, skipped: 0 }
+    for i in 0..count {
+        if z.entries[i].is_dir || z.entries[i].is_symlink {
+            report.skipped = report.skipped + 1
+        } else {
+            let n = zip_extract_to_path(z, i, &paths[i], overwrite)?
+            report.files = report.files + 1
+            report.bytes = report.bytes + n
+        }
+    }
+    return Result::Ok(report)
+}

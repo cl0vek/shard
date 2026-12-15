@@ -1,0 +1,3 @@
+entry:src/main.cave
+dep:shard=../../src
+dep:tuff=../../../tuff/src

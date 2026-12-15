@@ -1,0 +1,15 @@
+name:shard
+version:0.1.0
+description:Archive formats in pure Cave: tar (v7, ustar, pax, GNU extensions) and ZIP (with ZIP64), streaming readers and writers with path-safety helpers and zip-bomb defences.
+license:MIT OR Apache-2.0
+category:utilities
+category:serialization
+keyword:tar
+keyword:zip
+keyword:archive
+keyword:pax
+keyword:ustar
+keyword:zip64
+keyword:gzip
+keyword:streaming
+dep:tuff=../tuff/src

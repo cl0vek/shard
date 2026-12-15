@@ -1,0 +1,360 @@
+// czip: list, extract and create ZIP archives.
+//
+//     czip l ARCHIVE                  list the members
+//     czip x ARCHIVE MEMBER > out     write one member's data to standard output
+//     czip x ARCHIVE                  extract every file
+//     czip c ARCHIVE FILE...          create an archive of the named files
+//
+// The archive is read by seeking: only its central directory is held in
+// memory, and members are extracted 16 KiB of compressed data at a time
+// with their CRC-32 and size checked. `c` deflates; files up to 16 MiB are
+// written with their sizes in the local header, larger ones are streamed
+// with a data descriptor (and ZIP64 fields above 4 GB).
+//
+// Cave cannot create directories or read a file's mode or time, so `x`
+// writes files into directories that already exist and reports the members
+// it cannot place (directories and symbolic links are skipped), never
+// replacing an existing file; `c` stores mode 0644 and the time
+// 1980-01-01 00:00.
+//
+// `x` refuses member names that are absolute, contain a `..` component or
+// a NUL byte, whatever else is in the archive.
+//
+// Exit status: 0; 1 after an error or a refused or skipped member; 2 for
+// a usage error.
+
+use std::Result
+
+fn zeroed(n: i32) -> bytes {
+    var b: bytes = seq_new()
+    for i in 0..n {
+        push(b, 0)
+    }
+    return b
+}
+
+fn say(what: &str, name: &[u8]) {
+    var m: bytes = seq_new()
+    std::append_str(&mut m, "czip: ")
+    std::append_bytes(&mut m, name)
+    std::append_str(&mut m, ": ")
+    std::append_str(&mut m, what)
+    push(m, '\n')
+    let w = fs::write_all(2, &m)
+}
+
+fn say_error(e: shard::Error, name: &[u8]) {
+    var m: bytes = seq_new()
+    std::append_str(&mut m, "czip: ")
+    std::append_bytes(&mut m, name)
+    std::append_str(&mut m, ": ")
+    shard::append_error(&mut m, e)
+    push(m, '\n')
+    let w = fs::write_all(2, &m)
+}
+
+fn usage() -> i32 {
+    let w = fs::write_str(2, "usage: czip l ARCHIVE | czip x ARCHIVE [MEMBER] | czip c ARCHIVE FILE...\n")
+    return 2
+}
+
+fn pad_number(out: &mut bytes, v: i64, width: i32, fill: u8) {
+    var digits: bytes = seq_new()
+    std::append_i64_decimal(&mut digits, v)
+    for i in len(digits)..width {
+        push(out, fill)
+    }
+    std::append_bytes(out, &digits)
+}
+
+fn list(z: &shard::ZipReader) -> i32 {
+    var out: bytes = seq_new()
+    var total: i64 = 0
+    for i in 0..len(z.entries) {
+        let e = &z.entries[i]
+        pad_number(&mut out, e.size, 12, ' ')
+        if e.method == 0 {
+            std::append_str(&mut out, "  stored  ")
+        } else if e.method == 8 {
+            std::append_str(&mut out, "  deflate ")
+        } else {
+            std::append_str(&mut out, "  other   ")
+        }
+        pad_number(&mut out, e.year as i64, 4, '0')
+        push(out, '-')
+        pad_number(&mut out, e.month as i64, 2, '0')
+        push(out, '-')
+        pad_number(&mut out, e.day as i64, 2, '0')
+        push(out, ' ')
+        pad_number(&mut out, e.hour as i64, 2, '0')
+        push(out, ':')
+        pad_number(&mut out, e.minute as i64, 2, '0')
+        std::append_str(&mut out, "  ")
+        std::append_bytes(&mut out, &e.name)
+        push(out, '\n')
+        total = total + e.size
+        if len(out) > 60000 {
+            let w = fs::write_all(1, &out)
+            out = seq_new()
+        }
+    }
+    pad_number(&mut out, total, 12, ' ')
+    std::append_str(&mut out, "  ")
+    std::append_i64_decimal(&mut out, len(z.entries) as i64)
+    std::append_str(&mut out, " members\n")
+    let w = fs::write_all(1, &out)
+    return 0
+}
+
+// Stream member `index` to `fd`.
+fn extract_to(z: &mut shard::ZipReader, index: i32, fd: i32, label: &[u8]) -> bool {
+    match shard::zip_stream_open(z, index) {
+        Ok(stream) => {
+            var s = stream
+            var piece: bytes = seq_new()
+            var going = true
+            while going {
+                match shard::zip_stream_read(z, &mut s, &mut piece) {
+                    Ok(more) => { going = more }
+                    Err(e) => {
+                        say_error(e, label)
+                        return false
+                    }
+                }
+                if len(piece) > 0 {
+                    if !fs::write_all(fd, &piece) {
+                        say("write error", label)
+                        return false
+                    }
+                    piece = seq_new()
+                }
+            }
+            return true
+        }
+        Err(e) => {
+            say_error(e, label)
+            return false
+        }
+    }
+}
+
+fn extract_all(z: &mut shard::ZipReader) -> i32 {
+    var problems = 0
+    for i in 0..len(z.entries) {
+        var name: bytes = seq_new()
+        var skip = false
+        {
+            let e = &z.entries[i]
+            std::append_bytes(&mut name, &e.name)
+            if !shard::is_safe_path(&e.name) || !shard::is_safe_path(&e.raw_name) {
+                say("refused: unsafe member name", &e.name)
+                problems = problems + 1
+                skip = true
+            } else if e.is_dir {
+                skip = true
+            } else if e.is_symlink {
+                say("skipped: symbolic link", &e.name)
+                problems = problems + 1
+                skip = true
+            }
+        }
+        if !skip {
+            match fs::create_file_bytes(&name) {
+                Ok(f) => {
+                    let fd = fs::into_fd(f)
+                    if !extract_to(z, i, fd, &name) {
+                        problems = problems + 1
+                    }
+                    let c = fs::close_fd(fd)
+                }
+                Err(err) => {
+                    match err {
+                        Os(code) => {
+                            if code == 17 {
+                                say("skipped: already exists", &name)
+                            } else if code == 2 {
+                                say("skipped: its directory does not exist", &name)
+                            } else {
+                                say("skipped: cannot create", &name)
+                            }
+                        }
+                        InteriorNul => { say("skipped: cannot create", &name) }
+                    }
+                    problems = problems + 1
+                }
+            }
+        }
+    }
+    if problems > 0 {
+        return 1
+    }
+    return 0
+}
+
+fn flush(fd: i32, out: &mut bytes) -> bool {
+    if len(out) == 0 {
+        return true
+    }
+    let ok = fs::write_all(fd, out)
+    let n = len(out)
+    let dropped = std::discard_prefix(out, n)
+    return ok
+}
+
+fn create(path: &bytes) -> i32 {
+    var fd = 1
+    if !std::bytes_eq_str(path, "-") {
+        match fs::create_or_truncate_bytes(path) {
+            Ok(f) => { fd = fs::into_fd(f) }
+            Err(e) => {
+                say("cannot create", path)
+                return 1
+            }
+        }
+    }
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    var buf = zeroed(65536)
+    var status = 0
+    for i in 3..args::count() {
+        var name: bytes = seq_new()
+        let got = args::get(i, &mut name)
+        match fs::open_regular_file_bytes(&name) {
+            Ok(f) => {
+                let in_fd = fs::into_fd(f)
+                let size = fs::seek_fd(in_fd, 0, fs::seek_end())
+                let back = fs::seek_fd(in_fd, 0, fs::seek_set())
+                var start = 0
+                while start < len(name) && name[start] == '/' {
+                    start = start + 1
+                }
+                var member: bytes = seq_new()
+                std::append_byte_slice(&mut member, name[start:])
+                var failed = false
+                var o = shard::zip_options()
+                if shard::path_class_code(shard::classify_path(&member)) != 0 || size < 0 {
+                    say("skipped: not a usable member name", &name)
+                    status = 1
+                } else if size <= 16777216 {
+                    var data: bytes = seq_new()
+                    while true {
+                        let n = fs::read(in_fd, &mut buf)
+                        if n <= 0 {
+                            break
+                        }
+                        std::append_byte_slice(&mut data, buf[0:n])
+                    }
+                    match shard::zip_add(&mut w, &member, &data, &o, &mut out) {
+                        Ok(v) => { }
+                        Err(err) => {
+                            say_error(err, &name)
+                            failed = true
+                        }
+                    }
+                } else {
+                    o.zip64 = size > 3900000000
+                    match shard::zip_begin(&mut w, &member, &o, &mut out) {
+                        Ok(v) => { }
+                        Err(err) => {
+                            say_error(err, &name)
+                            failed = true
+                        }
+                    }
+                    while !failed {
+                        let n = fs::read(in_fd, &mut buf)
+                        if n <= 0 {
+                            break
+                        }
+                        match shard::zip_write(&mut w, buf[0:n], &mut out) {
+                            Ok(v) => { }
+                            Err(err) => {
+                                say_error(err, &name)
+                                failed = true
+                            }
+                        }
+                        if len(out) >= 65536 {
+                            if !flush(fd, &mut out) { failed = true }
+                        }
+                    }
+                    if !failed {
+                        match shard::zip_end(&mut w, &mut out) {
+                            Ok(v) => { }
+                            Err(err) => { failed = true }
+                        }
+                    }
+                }
+                let c = fs::close_fd(in_fd)
+                if failed {
+                    return 1
+                }
+                if !flush(fd, &mut out) {
+                    say("write error", path)
+                    return 1
+                }
+            }
+            Err(err) => {
+                say("cannot open", &name)
+                status = 1
+            }
+        }
+    }
+    match shard::zip_finish(&mut w, &mut out) {
+        Ok(v) => { }
+        Err(err) => { return 1 }
+    }
+    var ok = flush(fd, &mut out)
+    if fd != 1 {
+        if fs::close_fd(fd) != 0 { ok = false }
+    }
+    if !ok {
+        say("write error", path)
+        return 1
+    }
+    return status
+}
+
+fn main() -> i32 {
+    let argc = args::count()
+    if argc < 3 {
+        return usage()
+    }
+    var cmd: bytes = seq_new()
+    let g1 = args::get(1, &mut cmd)
+    var path: bytes = seq_new()
+    let g2 = args::get(2, &mut path)
+    if std::bytes_eq_str(&cmd, "c") && argc >= 4 {
+        return create(&path)
+    }
+    let is_list = std::bytes_eq_str(&cmd, "l") && argc == 3
+    let is_extract = std::bytes_eq_str(&cmd, "x") && (argc == 3 || argc == 4)
+    if !is_list && !is_extract {
+        return usage()
+    }
+    match shard::zip_open_path(&path, &shard::zip_limits()) {
+        Ok(reader) => {
+            var z = reader
+            var status = 0
+            if is_list {
+                status = list(&z)
+            } else if argc == 3 {
+                status = extract_all(&mut z)
+            } else {
+                var want: bytes = seq_new()
+                let g3 = args::get(3, &mut want)
+                let index = shard::zip_find(&z, &want)
+                if index < 0 {
+                    say("not found in archive", &want)
+                    status = 1
+                } else if !extract_to(&mut z, index, 1, &want) {
+                    status = 1
+                }
+            }
+            shard::zip_close(z)
+            return status
+        }
+        Err(e) => {
+            say_error(e, &path)
+            return 1
+        }
+    }
+}

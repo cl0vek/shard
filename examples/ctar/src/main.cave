@@ -1,0 +1,420 @@
+// ctar: list, extract and create tar archives.
+//
+//     ctar t ARCHIVE                  list the member names
+//     ctar x ARCHIVE MEMBER > out     write one member's data to standard output
+//     ctar x ARCHIVE                  extract every regular file
+//     ctar c ARCHIVE FILE...          create an archive of the named files
+//
+// ARCHIVE may be `-` for standard input or output. An archive that starts
+// with the gzip magic is decompressed as it is read, and `c` compresses
+// when ARCHIVE ends in `.gz` or `.tgz`.
+//
+// Cave cannot create directories, read a file's mode or time, or list a
+// directory, so:
+//
+//   - `x` writes files into directories that already exist and reports the
+//     members it cannot place; directories, links and devices are skipped
+//     with a note. Files are created exclusively: an existing name is
+//     never replaced or followed.
+//   - `c` takes the files to add on the command line, and stores mode 0644
+//     and time 0.
+//
+// `x` refuses member names that are absolute, contain a `..` component or
+// a NUL byte ("tar slip"), whatever else is in the archive.
+//
+// Memory use does not depend on the archive or member size: 64 KiB is read
+// at a time and member data is passed straight through.
+//
+// Exit status: 0; 1 after an error or a refused or skipped member; 2 for
+// a usage error.
+
+use std::Result
+use tuff::Format
+use shard::TarReader
+
+struct Job {
+    mode: i32,
+    want: bytes,
+    found: bool,
+    fd: i32,
+    problems: i32,
+    listing: bytes,
+}
+
+fn zeroed(n: i32) -> bytes {
+    var b: bytes = seq_new()
+    for i in 0..n {
+        push(b, 0)
+    }
+    return b
+}
+
+fn say(what: &str, name: &[u8]) {
+    var m: bytes = seq_new()
+    std::append_str(&mut m, "ctar: ")
+    std::append_bytes(&mut m, name)
+    std::append_str(&mut m, ": ")
+    std::append_str(&mut m, what)
+    push(m, '\n')
+    let w = fs::write_all(2, &m)
+}
+
+fn say_error(e: shard::Error) {
+    var m: bytes = seq_new()
+    std::append_str(&mut m, "ctar: ")
+    shard::append_error(&mut m, e)
+    push(m, '\n')
+    let w = fs::write_all(2, &m)
+}
+
+fn usage() -> i32 {
+    let w = fs::write_str(2, "usage: ctar t ARCHIVE | ctar x ARCHIVE [MEMBER] | ctar c ARCHIVE FILE...\n")
+    return 2
+}
+
+// A member header has been read.
+fn on_header(r: &TarReader, job: &mut Job) {
+    let e = &r.entry
+    let kind = shard::kind_code(e.kind)
+    if job.mode == 0 {
+        std::append_bytes(&mut job.listing, &e.name)
+        push(job.listing, '\n')
+        return
+    }
+    job.fd = -1
+    if job.mode == 1 {
+        if std::bytes_eq(&e.name, &job.want) && (kind == 0 || kind == 7) {
+            job.found = true
+            job.fd = 1
+        }
+        return
+    }
+    // Extract everything: refuse names that would leave this directory.
+    let class = shard::path_class_code(shard::classify_path(&e.name))
+    if class != 0 {
+        say("refused: unsafe member name", &e.name)
+        job.problems = job.problems + 1
+        return
+    }
+    if kind == 5 {
+        return
+    }
+    if kind != 0 && kind != 7 {
+        say("skipped: not a regular file", &e.name)
+        job.problems = job.problems + 1
+        return
+    }
+    match fs::create_file_bytes(&e.name) {
+        Ok(f) => { job.fd = fs::into_fd(f) }
+        Err(err) => {
+            match err {
+                Os(code) => {
+                    if code == 17 {
+                        say("skipped: already exists", &e.name)
+                    } else if code == 2 {
+                        say("skipped: its directory does not exist", &e.name)
+                    } else {
+                        say("skipped: cannot create", &e.name)
+                    }
+                }
+                InteriorNul => { say("skipped: cannot create", &e.name) }
+            }
+            job.problems = job.problems + 1
+        }
+    }
+}
+
+// Run the tar reader over one piece of plain archive data. False after a
+// fatal error.
+fn feed(r: &mut TarReader, job: &mut Job, chunk: &[u8]) -> bool {
+    var pos = 0
+    while true {
+        match shard::tar_reader_step(r, chunk, pos) {
+            Ok(s) => {
+                pos = s.next
+                let ev = shard::tar_event_code(s.event)
+                if ev == 0 || ev == 4 {
+                    break
+                }
+                if ev == 1 {
+                    on_header(r, job)
+                } else if ev == 2 {
+                    if job.fd >= 0 {
+                        if !fs::write_all(job.fd, chunk[s.start:s.end]) {
+                            say("write error", &r.entry.name)
+                            return false
+                        }
+                    }
+                } else {
+                    if job.fd > 2 {
+                        let c = fs::close_fd(job.fd)
+                    }
+                    job.fd = -1
+                }
+            }
+            Err(e) => {
+                say_error(e)
+                return false
+            }
+        }
+    }
+    if len(job.listing) > 0 {
+        let w = fs::write_all(1, &job.listing)
+        job.listing = seq_new()
+    }
+    return true
+}
+
+fn open_input(path: &bytes) -> i32 {
+    if std::bytes_eq_str(path, "-") {
+        return 0
+    }
+    match fs::open_regular_file_bytes(path) {
+        Ok(f) => { return fs::into_fd(f) }
+        Err(e) => {
+            say("cannot open", path)
+            return -1
+        }
+    }
+}
+
+fn read_archive(path: &bytes, job: &mut Job) -> i32 {
+    let fd = open_input(path)
+    if fd < 0 {
+        return 1
+    }
+    var r = shard::tar_reader_new(&shard::tar_limits())
+    var z = tuff::inflater_new(Format::Gzip, tuff::unlimited())
+    var buf = zeroed(65536)
+    var plain: bytes = seq_new()
+    var first = true
+    var gz = false
+    var gz_done = false
+    while true {
+        let n = fs::read(fd, &mut buf) as i32
+        if n < 0 {
+            say("read error", path)
+            return 1
+        }
+        if n == 0 {
+            break
+        }
+        if first {
+            gz = n >= 2 && buf[0] == 31 && buf[1] == 139
+            first = false
+        }
+        if !gz {
+            if !feed(&mut r, job, buf[0:n]) {
+                return 1
+            }
+        } else {
+            var i = 0
+            while i < n && !gz_done {
+                var e = i + 8192
+                if e > n {
+                    e = n
+                }
+                match tuff::inflater_write(&mut z, buf[i:e], &mut plain) {
+                    Ok(done) => { gz_done = done }
+                    Err(err) => {
+                        say("corrupt gzip data", path)
+                        return 1
+                    }
+                }
+                if !feed(&mut r, job, &plain) {
+                    return 1
+                }
+                plain = seq_new()
+                i = e
+            }
+        }
+    }
+    if gz {
+        match tuff::inflater_finish(&mut z) {
+            Ok(done) => { }
+            Err(err) => {
+                say("unexpected end of gzip data", path)
+                return 1
+            }
+        }
+    }
+    match shard::tar_reader_finish(&mut r) {
+        Ok(complete) => {
+            if !complete {
+                say("warning: no end-of-archive marker", path)
+            }
+        }
+        Err(e) => {
+            say_error(e)
+            return 1
+        }
+    }
+    if job.mode == 1 && !job.found {
+        say("not found in archive", &job.want)
+        return 1
+    }
+    if job.problems > 0 {
+        return 1
+    }
+    return 0
+}
+
+fn ends_with(path: &bytes, suffix: &str) -> bool {
+    let n = len(path)
+    let m = len(suffix)
+    if n < m {
+        return false
+    }
+    return std::bytes_eq_str(path[n - m:], suffix)
+}
+
+// Write `out` through the optional compressor to `fd` and empty it.
+fn emit(fd: i32, gz: bool, d: &mut tuff::Deflater, out: &mut bytes) -> bool {
+    var ok = true
+    if gz {
+        var packed: bytes = seq_new()
+        tuff::deflater_write(d, out, &mut packed)
+        ok = fs::write_all(fd, &packed)
+    } else {
+        ok = fs::write_all(fd, out)
+    }
+    let n = len(out)
+    let dropped = std::discard_prefix(out, n)
+    return ok
+}
+
+fn create_archive(path: &bytes) -> i32 {
+    var fd = 1
+    if !std::bytes_eq_str(path, "-") {
+        match fs::create_or_truncate_bytes(path) {
+            Ok(f) => { fd = fs::into_fd(f) }
+            Err(e) => {
+                say("cannot create", path)
+                return 1
+            }
+        }
+    }
+    let gz = ends_with(path, ".gz") || ends_with(path, ".tgz")
+    var d = tuff::deflater_new_gzip(&tuff::gzip_options())
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    var buf = zeroed(65536)
+    var status = 0
+    for i in 3..args::count() {
+        var name: bytes = seq_new()
+        let got = args::get(i, &mut name)
+        match fs::open_regular_file_bytes(&name) {
+            Ok(f) => {
+                let in_fd = fs::into_fd(f)
+                let size = fs::seek_fd(in_fd, 0, fs::seek_end())
+                let back = fs::seek_fd(in_fd, 0, fs::seek_set())
+                // Store the name relative, as tar does.
+                var start = 0
+                while start < len(name) && name[start] == '/' {
+                    start = start + 1
+                }
+                var e = shard::tar_entry(name[start:])
+                if shard::path_class_code(shard::classify_path(&e.name)) != 0 || size < 0 {
+                    say("skipped: not a usable member name", &name)
+                    status = 1
+                } else {
+                    var failed = false
+                    match shard::tar_begin(&mut w, &e, size, &mut out) {
+                        Ok(v) => { }
+                        Err(err) => { failed = true }
+                    }
+                    var left = size
+                    while left > 0 && !failed {
+                        let n = fs::read(in_fd, &mut buf)
+                        if n <= 0 {
+                            // The file shrank: pad with zeros so the archive stays valid.
+                            say("warning: file shrank, padded with zeros", &name)
+                            status = 1
+                            var fill = zeroed(65536)
+                            while left > 0 && !failed {
+                                var k = 65536
+                                if left < 65536 { k = left as i32 }
+                                match shard::tar_write(&mut w, fill[0:k], &mut out) {
+                                    Ok(v) => { }
+                                    Err(err) => { failed = true }
+                                }
+                                if !emit(fd, gz, &mut d, &mut out) { failed = true }
+                                left = left - (k as i64)
+                            }
+                            break
+                        }
+                        var k = n
+                        if k > left { k = left }
+                        match shard::tar_write(&mut w, buf[0:k], &mut out) {
+                            Ok(v) => { }
+                            Err(err) => { failed = true }
+                        }
+                        left = left - k
+                        if !emit(fd, gz, &mut d, &mut out) { failed = true }
+                    }
+                    if !failed {
+                        match shard::tar_end(&mut w, &mut out) {
+                            Ok(v) => { }
+                            Err(err) => { failed = true }
+                        }
+                    }
+                    if failed {
+                        say("cannot add", &name)
+                        return 1
+                    }
+                }
+                let c = fs::close_fd(in_fd)
+            }
+            Err(err) => {
+                say("cannot open", &name)
+                status = 1
+            }
+        }
+    }
+    match shard::tar_finish(&mut w, &mut out) {
+        Ok(v) => { }
+        Err(err) => { return 1 }
+    }
+    var ok = emit(fd, gz, &mut d, &mut out)
+    if gz {
+        var tail: bytes = seq_new()
+        tuff::deflater_finish(&mut d, &mut tail)
+        if !fs::write_all(fd, &tail) { ok = false }
+    }
+    if fd != 1 {
+        if fs::close_fd(fd) != 0 { ok = false }
+    }
+    if !ok {
+        say("write error", path)
+        return 1
+    }
+    return status
+}
+
+fn main() -> i32 {
+    let argc = args::count()
+    if argc < 3 {
+        return usage()
+    }
+    var cmd: bytes = seq_new()
+    let g1 = args::get(1, &mut cmd)
+    var path: bytes = seq_new()
+    let g2 = args::get(2, &mut path)
+    var job = Job { mode: 0, want: seq_new(), found: false, fd: -1, problems: 0, listing: seq_new() }
+    if std::bytes_eq_str(&cmd, "t") && argc == 3 {
+        return read_archive(&path, &mut job)
+    }
+    if std::bytes_eq_str(&cmd, "x") && argc == 3 {
+        job.mode = 2
+        return read_archive(&path, &mut job)
+    }
+    if std::bytes_eq_str(&cmd, "x") && argc == 4 {
+        job.mode = 1
+        let g3 = args::get(3, &mut job.want)
+        return read_archive(&path, &mut job)
+    }
+    if std::bytes_eq_str(&cmd, "c") && argc >= 4 {
+        return create_archive(&path)
+    }
+    return usage()
+}

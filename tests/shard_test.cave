@@ -1,0 +1,3811 @@
+// Tests for shard. Run from the package directory:
+//
+//     cave test tests/shard_test.cave --dep shard=src --dep tuff=../tuff/src --timeout 120
+//
+// The archives in the `fx_*` functions at the end were written by GNU tar
+// 1.35, bsdtar, Python's tarfile and zipfile, Info-ZIP zip 3.0 and 7-Zip;
+// the expected values were read from them with Python.
+
+use std::Result
+use std::Option
+use shard::Error
+use shard::TarEntry
+use shard::TarReader
+use shard::TarArchive
+use shard::TarWriter
+use shard::ZipReader
+use shard::ZipWriter
+use shard::ZipOptions
+use shard::EntryKind
+use shard::Civil
+use tuff::Format
+
+// ------------------------------------------------------------- helpers
+
+fn b(s: &str) -> bytes {
+    return std::bytes_from_str(s)
+}
+
+fn same(x: &[u8], s: &str) -> bool {
+    return std::bytes_eq_str(x, s)
+}
+
+fn code_of<T>(r: Result<T, Error>) -> i32 {
+    match r {
+        Ok(v) => { return 0 }
+        Err(e) => { return shard::error_code(e) }
+    }
+}
+
+fn value_of<T>(r: Result<T, Error>) -> i64 {
+    match r {
+        Ok(v) => { return -1 }
+        Err(e) => { return shard::error_value(e) }
+    }
+}
+
+fn hexval(c: u8) -> u8 {
+    if c >= 'a' { return c - 'a' + 10 }
+    return c - '0'
+}
+
+fn unhex(h: &[u8]) -> bytes {
+    var out: bytes = seq_new()
+    var i = 0
+    while i + 1 < len(h) {
+        push(out, hexval(h[i]) * 16 + hexval(h[i + 1]))
+        i = i + 2
+    }
+    return out
+}
+
+// A gzip-compressed, hex-encoded fixture.
+fn fixture(h: &bytes) -> bytes {
+    let packed = unhex(h)
+    var out: bytes = seq_new()
+    match tuff::gzip_decompress(&packed, 10000000, &mut out) {
+        Ok(n) => { return out }
+        Err(e) => { return seq_new() }
+    }
+}
+
+fn filled(n: i32, c: u8) -> bytes {
+    var out: bytes = seq_new()
+    for i in 0..n {
+        push(out, c)
+    }
+    return out
+}
+
+fn pattern(n: i32, seed: i32) -> bytes {
+    var out: bytes = seq_new()
+    var x = seed * 7919 + 1
+    for i in 0..n {
+        x = (x * 1103515245 + 12345) & 2147483647
+        push(out, ((x >> 16) & 255) as u8)
+    }
+    return out
+}
+
+fn text_data(n: i32) -> bytes {
+    var out: bytes = seq_new()
+    var i = 0
+    while len(out) < n {
+        std::append_str(&mut out, "line ")
+        std::append_i64_decimal(&mut out, i as i64)
+        push(out, '\n')
+        i = i + 1
+    }
+    let extra = len(out) - n
+    var cut: bytes = seq_new()
+    std::append_byte_slice(&mut cut, out[0:n])
+    return cut
+}
+
+fn tar_of(data: &[u8]) -> TarArchive {
+    match shard::tar_read(data, &shard::tar_limits()) {
+        Ok(a) => { return a }
+        Err(e) => {
+            let x = proc::exit_now(90)
+            return TarArchive { entries: seq_new(), complete: false, global_keys: seq_new(), global_values: seq_new() }
+        }
+    }
+}
+
+fn entry_data(a: &TarArchive, i: i32, data: &[u8]) -> bytes {
+    var out: bytes = seq_new()
+    let ok = shard::tar_entry_data(a, i, data, &mut out)
+    return out
+}
+
+fn zip_of(data: bytes) -> ZipReader {
+    match shard::zip_open_bytes(data, &shard::zip_limits()) {
+        Ok(z) => { return z }
+        Err(e) => {
+            let x = proc::exit_now(91)
+            var none: bytes = seq_new()
+            return zip_of(none)
+        }
+    }
+}
+
+fn read_member(z: &mut ZipReader, i: i32) -> bytes {
+    var out: bytes = seq_new()
+    match shard::zip_read_entry(z, i, &mut out) {
+        Ok(v) => { return out }
+        Err(e) => { return b("<error>") }
+    }
+}
+
+fn member_code(z: &mut ZipReader, i: i32) -> i32 {
+    var out: bytes = seq_new()
+    return code_of(shard::zip_read_entry(z, i, &mut out))
+}
+
+fn ok(r: Result<bool, Error>) -> bool {
+    match r {
+        Ok(v) => { return v }
+        Err(e) => { return false }
+    }
+}
+
+// A unique name in /tmp for files the tests create.
+fn tmp_name(tag: &str) -> bytes {
+    var p = b("shard-test-")
+    std::append_i64_decimal(&mut p, proc::self_pid() as i64)
+    push(p, '-')
+    std::append_str(&mut p, tag)
+    return p
+}
+
+fn tmp_path(tag: &str) -> bytes {
+    var p = b("/tmp/")
+    let n = tmp_name(tag)
+    std::append_bytes(&mut p, &n)
+    return p
+}
+
+fn read_back(path: &bytes) -> bytes {
+    match fs::read_all_bytes(path) {
+        Ok(d) => { return d }
+        Err(e) => { return b("<missing>") }
+    }
+}
+
+fn remove(path: &bytes) {
+    match fs::remove_bytes(path) {
+        Ok(v) => { }
+        Err(e) => { }
+    }
+}
+
+fn tfield_is(a: &TarArchive, i: i32, field: &str, want: &str) -> bool {
+    let e = &a.entries[i]
+    if std::bytes_eq_str(&b(field), "name") { return same(&e.name, want) }
+    if std::bytes_eq_str(&b(field), "link_name") { return same(&e.link_name, want) }
+    if std::bytes_eq_str(&b(field), "uname") { return same(&e.uname, want) }
+    return same(&e.gname, want)
+}
+
+fn tname_eq(a: &TarArchive, i: i32, want: &bytes) -> bool {
+    let e = &a.entries[i]
+    return std::bytes_eq(&e.name, want)
+}
+
+fn tglobal_is(a: &TarArchive, which: &str, i: i32, want: &str) -> bool {
+    if std::bytes_eq_str(&b(which), "keys") { return same(&a.global_keys[i], want) }
+    return same(&a.global_values[i], want)
+}
+
+// --------------------------------------------------------- raw tar headers
+
+fn put_text(h: &mut bytes, at: i32, text: &str) {
+    let t = b(text)
+    for i in 0..len(t) {
+        h[at + i] = t[i]
+    }
+}
+
+fn put_oct(h: &mut bytes, at: i32, width: i32, v: i64) {
+    var x = v
+    var i = at + width - 2
+    while i >= at {
+        h[i] = (48 + (x & 7)) as u8
+        x = x >> 3
+        i = i - 1
+    }
+    h[at + width - 1] = 0
+}
+
+fn fix_sum(h: &mut bytes) {
+    var sum: i64 = 0
+    for i in 0..512 {
+        if i >= 148 && i < 156 {
+            sum = sum + 32
+        } else {
+            sum = sum + (h[i] as i64)
+        }
+    }
+    put_oct(h, 148, 7, sum)
+    h[155] = ' '
+}
+
+// A ustar header block with sensible fields and a correct checksum.
+fn hdr(name: &str, flag: u8, size: i64) -> bytes {
+    var h = filled(512, 0)
+    put_text(&mut h, 0, name)
+    put_oct(&mut h, 100, 8, 420)
+    put_oct(&mut h, 108, 8, 1000)
+    put_oct(&mut h, 116, 8, 100)
+    put_oct(&mut h, 124, 12, size)
+    put_oct(&mut h, 136, 12, 1700000000)
+    h[156] = flag
+    put_text(&mut h, 257, "ustar")
+    h[263] = '0'
+    h[264] = '0'
+    fix_sum(&mut h)
+    return h
+}
+
+fn pad_to_block(out: &mut bytes) {
+    while len(out) % 512 != 0 {
+        push(out, 0)
+    }
+}
+
+// An archive of one header, `data` and the end marker.
+fn one_member(h: &bytes, data: &[u8]) -> bytes {
+    var out = std::clone_bytes(h)
+    std::append_bytes(&mut out, data)
+    pad_to_block(&mut out)
+    let z = filled(1024, 0)
+    std::append_bytes(&mut out, &z)
+    return out
+}
+
+// A pax extended header ('x' or 'g') holding `records`, then a member.
+fn pax_member(kind: u8, records: &str, name: &str, data: &str) -> bytes {
+    let body = b(records)
+    var out = hdr("PaxHeaders/x", kind, len(body) as i64)
+    std::append_bytes(&mut out, &body)
+    pad_to_block(&mut out)
+    let d = b(data)
+    let h = hdr(name, '0', len(d) as i64)
+    std::append_bytes(&mut out, &h)
+    std::append_bytes(&mut out, &d)
+    pad_to_block(&mut out)
+    let z = filled(1024, 0)
+    std::append_bytes(&mut out, &z)
+    return out
+}
+
+fn first_name(data: &[u8]) -> bytes {
+    match shard::tar_read(data, &shard::tar_limits()) {
+        Ok(a) => {
+            if len(a.entries) == 0 { return b("<none>") }
+            let e = &a.entries[0]
+            return std::clone_bytes(&e.name)
+        }
+        Err(e) => { return b("<error>") }
+    }
+}
+
+// Every event of a streaming read in `chunk`-byte pieces, as text.
+fn tar_events(data: &[u8], chunk: i32) -> bytes {
+    var out: bytes = seq_new()
+    var r = shard::tar_reader_new(&shard::tar_limits())
+    var at = 0
+    var crc = tuff::crc32_new()
+    var done = false
+    while at < len(data) && !done {
+        var e = at + chunk
+        if e > len(data) { e = len(data) }
+        let piece = data[at:e]
+        var pos = 0
+        var going = true
+        while going {
+            match shard::tar_reader_step(&mut r, piece, pos) {
+                Ok(s) => {
+                    pos = s.next
+                    let ev = shard::tar_event_code(s.event)
+                    if ev == 0 {
+                        going = false
+                    } else if ev == 1 {
+                        std::append_bytes(&mut out, &r.entry.name)
+                        push(out, ' ')
+                        std::append_i64_decimal(&mut out, r.entry.size)
+                        push(out, ' ')
+                        std::append_i64_decimal(&mut out, r.entry.header_offset)
+                        push(out, ' ')
+                        tuff::crc32_reset(&mut crc)
+                    } else if ev == 2 {
+                        tuff::crc32_update(&mut crc, piece[s.start:s.end])
+                    } else if ev == 3 {
+                        std::append_i64_decimal(&mut out, tuff::crc32_value(&crc))
+                        push(out, '\n')
+                    } else {
+                        std::append_str(&mut out, "END\n")
+                        going = false
+                        done = true
+                    }
+                }
+                Err(err) => {
+                    std::append_str(&mut out, "ERR ")
+                    std::append_i64_decimal(&mut out, shard::error_code(err) as i64)
+                    return out
+                }
+            }
+        }
+        at = e
+    }
+    match shard::tar_reader_finish(&mut r) {
+        Ok(c) => {
+            if c { std::append_str(&mut out, "complete") } else { std::append_str(&mut out, "incomplete") }
+        }
+        Err(err) => {
+            std::append_str(&mut out, "ERR ")
+            std::append_i64_decimal(&mut out, shard::error_code(err) as i64)
+        }
+    }
+    return out
+}
+
+// Read a whole tar archive in `chunk`-byte pieces, returning the final
+// error code, 0 for success (end marker or not).
+fn tar_stream_code(data: &[u8], chunk: i32) -> i32 {
+    let ev = tar_events(data, chunk)
+    let n = len(ev)
+    let at = std::bytes_find_str(&ev, "ERR ", 0)
+    if at < 0 { return 0 }
+    match std::parse_i64_decimal(ev[at + 4:n]) {
+        Some(v) => { return v as i32 }
+        None => { return -1 }
+    }
+}
+
+// Open and fully extract a ZIP archive in memory: 0 on success, else the
+// first error code. Never traps, whatever the input.
+fn zip_try_all(data: bytes) -> i32 {
+    match shard::zip_open_bytes(data, &shard::zip_limits()) {
+        Ok(reader) => {
+            var z = reader
+            for i in 0..len(z.entries) {
+                let c = member_code(&mut z, i)
+                if c != 0 { return c }
+            }
+            return 0
+        }
+        Err(e) => { return shard::error_code(e) }
+    }
+}
+
+// A small ZIP made by shard: one deflated and one stored member.
+fn small_zip() -> bytes {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let t = text_data(3000)
+    let a = shard::zip_add(&mut w, &b("a.txt"), &t, &shard::zip_options(), &mut out)
+    var o = shard::zip_options()
+    o.method = 0
+    let c = shard::zip_add(&mut w, &b("b.bin"), &b("stored"), &o, &mut out)
+    let f = shard::zip_finish(&mut w, &mut out)
+    return out
+}
+
+fn finish_zip(w: &mut ZipWriter, out: &mut bytes) {
+    let f = shard::zip_finish(w, out)
+}
+
+fn le16_at(d: &[u8], at: i32) -> i32 {
+    return (d[at] as i32) | ((d[at + 1] as i32) << 8)
+}
+
+fn le32_at(d: &[u8], at: i32) -> i64 {
+    return (d[at] as i64) | ((d[at + 1] as i64) << 8) | ((d[at + 2] as i64) << 16) | ((d[at + 3] as i64) << 24)
+}
+
+fn set32(d: &mut bytes, at: i32, v: i64) {
+    d[at] = (v & 255) as u8
+    d[at + 1] = ((v >> 8) & 255) as u8
+    d[at + 2] = ((v >> 16) & 255) as u8
+    d[at + 3] = ((v >> 24) & 255) as u8
+}
+
+fn set16(d: &mut bytes, at: i32, v: i32) {
+    d[at] = (v & 255) as u8
+    d[at + 1] = ((v >> 8) & 255) as u8
+}
+
+// Offset of the first central directory record, found by its signature.
+fn central_at(d: &[u8]) -> i32 {
+    for i in 0..len(d) - 3 {
+        if d[i] == 'P' && d[i + 1] == 'K' && d[i + 2] == 1 && d[i + 3] == 2 { return i }
+    }
+    return -1
+}
+
+fn eocd_at(d: &[u8]) -> i32 {
+    var i = len(d) - 22
+    while i >= 0 {
+        if d[i] == 'P' && d[i + 1] == 'K' && d[i + 2] == 5 && d[i + 3] == 6 { return i }
+        i = i - 1
+    }
+    return -1
+}
+
+// ------------------------------------------------------------- errors
+
+fn test_error_codes_in_order() -> bool {
+    return shard::error_code(Error::Truncated(1)) == 1 && shard::error_code(Error::TarChecksum(1)) == 5 &&
+        shard::error_code(Error::ZipNoEnd(1)) == 10 && shard::error_code(Error::ZipIndex(1)) == 25 &&
+        shard::error_code(Error::UnsafePath(1)) == 26
+}
+
+fn test_error_value() -> bool {
+    return shard::error_value(Error::ZipCrc(7)) == 7 && shard::error_value(Error::Io(13)) == 13
+}
+
+fn test_append_error_tar() -> bool {
+    var m: bytes = seq_new()
+    shard::append_error(&mut m, Error::TarChecksum(512))
+    return same(&m, "tar header checksum mismatch at byte 512")
+}
+
+fn test_append_error_zip() -> bool {
+    var m: bytes = seq_new()
+    shard::append_error(&mut m, Error::ZipCrc(3))
+    return same(&m, "zip entry CRC-32 mismatch, entry 3")
+}
+
+fn test_append_error_unsafe_path() -> bool {
+    var m: bytes = seq_new()
+    shard::append_error(&mut m, Error::UnsafePath(4))
+    return same(&m, "unsafe member name refused, entry 4")
+}
+
+// ------------------------------------------------------------- path safety
+
+fn cls(name: &str) -> i32 {
+    return shard::path_class_code(shard::classify_path(&b(name)))
+}
+
+fn lnk(entry: &str, target: &str, sym: bool) -> i32 {
+    return shard::path_class_code(shard::classify_link(&b(entry), &b(target), sym))
+}
+
+fn test_path_safe_plain() -> bool { return cls("a.txt") == 0 && cls("dir/sub/file") == 0 }
+fn test_path_safe_dot_components() -> bool { return cls("./a") == 0 && cls("a/./b") == 0 && cls("a/") == 0 }
+fn test_path_safe_dots_in_names() -> bool { return cls("..a") == 0 && cls("a..") == 0 && cls("...") == 0 && cls("a/..b/c") == 0 }
+fn test_path_empty() -> bool { return cls("") == 1 }
+fn test_path_absolute_slash() -> bool { return cls("/etc/passwd") == 2 && cls("/") == 2 }
+fn test_path_absolute_backslash() -> bool { return cls("\\windows\\x") == 2 }
+fn test_path_absolute_drive() -> bool { return cls("C:\\x") == 2 && cls("c:x") == 2 && cls("1:x") == 0 }
+fn test_path_dotdot_leading() -> bool { return cls("../x") == 3 && cls("..") == 3 }
+fn test_path_dotdot_inner() -> bool { return cls("a/../b") == 3 && cls("a/b/..") == 3 }
+fn test_path_dotdot_backslash() -> bool { return cls("a\\..\\..\\x") == 3 && cls("..\\x") == 3 }
+
+fn test_path_nul() -> bool {
+    var n = b("a")
+    push(n, 0)
+    std::append_str(&mut n, "b")
+    return shard::path_class_code(shard::classify_path(&n)) == 4 && !shard::is_safe_path(&n)
+}
+
+fn test_is_safe_path() -> bool {
+    return shard::is_safe_path(&b("x/y")) && !shard::is_safe_path(&b("../y")) && !shard::is_safe_path(&b(""))
+}
+
+fn test_link_hard_uses_path_rules() -> bool { return lnk("a", "b/c", false) == 0 && lnk("a", "../c", false) == 3 && lnk("a", "/c", false) == 2 }
+fn test_link_symlink_sibling() -> bool { return lnk("d/link", "target", true) == 0 }
+fn test_link_symlink_up_inside() -> bool { return lnk("d/e/link", "../x", true) == 0 && lnk("d/e/link", "../../x", true) == 0 }
+fn test_link_symlink_escapes() -> bool { return lnk("link", "../x", true) == 3 && lnk("d/link", "../../x", true) == 3 }
+fn test_link_symlink_escapes_midway() -> bool { return lnk("d/link", "../../d/x", true) == 3 }
+fn test_link_symlink_dot_components() -> bool { return lnk("./d/./link", "./../x", true) == 0 && lnk("./link", "./x/../../y", true) == 3 }
+fn test_link_symlink_absolute() -> bool { return lnk("l", "/etc", true) == 2 && lnk("l", "D:/x", true) == 2 }
+fn test_link_symlink_empty() -> bool { return lnk("l", "", true) == 1 }
+fn test_link_entry_with_dotdot() -> bool { return lnk("../l", "x", true) == 3 }
+fn test_link_symlink_down_then_up() -> bool { return lnk("l", "a/b/../../c", true) == 0 && lnk("l", "a/../../c", true) == 3 }
+
+fn test_extract_path_joins() -> bool {
+    var out: bytes = seq_new()
+    let r = shard::extract_path(&b("dest"), &b("a/b.txt"), &mut out)
+    return r && same(&out, "dest/a/b.txt")
+}
+
+fn test_extract_path_trailing_slash_dir() -> bool {
+    var out: bytes = seq_new()
+    let r = shard::extract_path(&b("dest/"), &b("./a//b/"), &mut out)
+    return r && same(&out, "dest/a/b")
+}
+
+fn test_extract_path_empty_dir() -> bool {
+    var out: bytes = seq_new()
+    let r = shard::extract_path(&b(""), &b("x"), &mut out)
+    return r && same(&out, "x")
+}
+
+fn test_extract_path_refuses_unsafe() -> bool {
+    var out: bytes = seq_new()
+    let a = shard::extract_path(&b("d"), &b("../x"), &mut out)
+    let c = shard::extract_path(&b("d"), &b("/x"), &mut out)
+    let e = shard::extract_path(&b("d"), &b("./"), &mut out)
+    return !a && !c && !e && len(out) == 0
+}
+
+// ------------------------------------------------------------- calendar
+
+fn test_civil_epoch() -> bool { return shard::civil_to_unix(1970, 1, 1, 0, 0, 0) == 0 }
+fn test_civil_dos_epoch() -> bool { return shard::civil_to_unix(1980, 1, 1, 0, 0, 0) == 315532800 }
+fn test_civil_leap_day() -> bool { return shard::civil_to_unix(2000, 2, 29, 0, 0, 0) == 951782400 }
+fn test_civil_known_time() -> bool { return shard::civil_to_unix(2023, 11, 14, 22, 13, 20) == 1700000000 }
+fn test_civil_before_epoch() -> bool { return shard::civil_to_unix(1969, 12, 31, 23, 59, 59) == -1 }
+fn test_civil_dos_last() -> bool { return shard::civil_to_unix(2107, 12, 31, 23, 59, 58) == 4354819198 }
+
+fn test_unix_to_civil_known() -> bool {
+    let c = shard::unix_to_civil(1700000000)
+    return c.year == 2023 && c.month == 11 && c.day == 14 && c.hour == 22 && c.minute == 13 && c.second == 20
+}
+
+fn test_unix_to_civil_negative() -> bool {
+    let c = shard::unix_to_civil(-1)
+    return c.year == 1969 && c.month == 12 && c.day == 31 && c.hour == 23 && c.minute == 59 && c.second == 59
+}
+
+fn test_unix_to_civil_clamps() -> bool {
+    let hi = shard::unix_to_civil(9223372036854775807)
+    let lo = shard::unix_to_civil(-9223372036854775807)
+    return hi.year == 9999 && hi.month == 12 && hi.day == 31 && lo.year == -9999 && lo.month == 1 && lo.day == 1
+}
+
+fn test_civil_round_trip_sweep() -> bool {
+    var t: i64 = -5000000000
+    while t < 6000000000 {
+        let c = shard::unix_to_civil(t)
+        if shard::civil_to_unix(c.year, c.month, c.day, c.hour, c.minute, c.second) != t { return false }
+        t = t + 86399 * 37 + 13
+    }
+    return true
+}
+
+// ------------------------------------------------------ tar: real archives
+
+fn long_n() -> bytes {
+    var n = b("dir/long-")
+    for i in 0..120 {
+        push(n, 'n')
+    }
+    std::append_str(&mut n, ".txt")
+    return n
+}
+
+fn mid_m() -> bytes {
+    var n = b("dir/sub/")
+    for i in 0..95 {
+        push(n, 'm')
+    }
+    std::append_str(&mut n, ".txt")
+    return n
+}
+
+fn data_bin() -> bytes {
+    var d: bytes = seq_new()
+    for k in 0..3 {
+        for i in 0..256 {
+            push(d, i as u8)
+        }
+    }
+    return d
+}
+
+fn test_gnu_gnu_names() -> bool {
+    let d = fx_gnu_gnu()
+    let a = tar_of(&d)
+    if len(a.entries) != 9 || !a.complete { return false }
+    let n4 = long_n()
+    let n7 = mid_m()
+    return tfield_is(&a, 0, "name", "hello.txt") && tfield_is(&a, 1, "name", "hard") &&
+        tfield_is(&a, 3, "name", "dir/") && tname_eq(&a, 4, &n4) &&
+        tname_eq(&a, 7, &n7) && tfield_is(&a, 8, "name", "café.txt")
+}
+
+fn test_gnu_gnu_format_and_owner() -> bool {
+    let d = fx_gnu_gnu()
+    let a = tar_of(&d)
+    let e = &a.entries[0]
+    return shard::tar_format_code(e.format) == 2 && e.uid == 1000 && e.gid == 50 &&
+        same(&e.uname, "alice") && same(&e.gname, "staff") && e.mtime == 1700000000 && e.mode == 420
+}
+
+fn test_gnu_gnu_kinds() -> bool {
+    let d = fx_gnu_gnu()
+    let a = tar_of(&d)
+    return shard::kind_code(a.entries[0].kind) == 0 && shard::kind_code(a.entries[1].kind) == 1 &&
+        shard::kind_code(a.entries[2].kind) == 2 && shard::kind_code(a.entries[3].kind) == 5 &&
+        a.entries[2].mode == 511 && a.entries[3].mode == 493 && a.entries[3].mtime == 1690000000
+}
+
+fn test_gnu_gnu_links() -> bool {
+    let d = fx_gnu_gnu()
+    let a = tar_of(&d)
+    return tfield_is(&a, 1, "link_name", "hello.txt") && tfield_is(&a, 2, "link_name", "hello.txt") &&
+        a.entries[1].size == 0 && a.entries[2].size == 0
+}
+
+fn test_gnu_gnu_long_name_offsets() -> bool {
+    let d = fx_gnu_gnu()
+    let a = tar_of(&d)
+    // The 'L' record starts the member at 2560; its data follows 3 blocks later.
+    return a.entries[4].header_offset == 2560 && a.entries[4].data_offset == 4096 && a.entries[4].size == 10
+}
+
+fn test_gnu_gnu_data() -> bool {
+    let d = fx_gnu_gnu()
+    let a = tar_of(&d)
+    let h = entry_data(&a, 0, &d)
+    let bin = entry_data(&a, 6, &d)
+    let want = data_bin()
+    return same(&h, "hello, world\n") && std::bytes_eq(&bin, &want) && a.entries[6].mode == 384 && a.entries[6].mtime == 1600000000
+}
+
+fn test_gnu_gnu_long_member_data() -> bool {
+    let d = fx_gnu_gnu()
+    let a = tar_of(&d)
+    let l = entry_data(&a, 4, &d)
+    let c = entry_data(&a, 8, &d)
+    return same(&l, "long name\n") && same(&c, "café\n") && a.entries[4].mode == 416
+}
+
+fn test_gnu_pax_reads_path_records() -> bool {
+    let d = fx_gnu_pax()
+    let a = tar_of(&d)
+    let n4 = long_n()
+    return len(a.entries) == 9 && tname_eq(&a, 4, &n4) && tfield_is(&a, 8, "name", "café.txt")
+}
+
+fn test_gnu_pax_format_and_extra_keys() -> bool {
+    let d = fx_gnu_pax()
+    let a = tar_of(&d)
+    let e = &a.entries[0]
+    // atime and ctime are kept as records the entry fields do not cover.
+    return shard::tar_format_code(e.format) == 3 && len(e.pax_keys) == 2 && same(&e.pax_keys[0], "atime") &&
+        same(&e.pax_keys[1], "ctime") && e.header_offset == 0 && e.data_offset == 1536
+}
+
+fn test_gnu_pax_data() -> bool {
+    let d = fx_gnu_pax()
+    let a = tar_of(&d)
+    let h = entry_data(&a, 0, &d)
+    let c = entry_data(&a, 8, &d)
+    return same(&h, "hello, world\n") && same(&c, "café\n") && a.entries[8].header_offset == 14848
+}
+
+fn test_gnu_ustar_prefix() -> bool {
+    let d = fx_gnu_ustar()
+    let a = tar_of(&d)
+    let want = mid_m()
+    let m = entry_data(&a, 2, &d)
+    return len(a.entries) == 3 && shard::tar_format_code(a.entries[0].format) == 1 &&
+        tname_eq(&a, 2, &want) && same(&m, "mid\n") && tfield_is(&a, 1, "name", "dir/sub/")
+}
+
+fn test_gnu_v7() -> bool {
+    let d = fx_gnu_v7()
+    let a = tar_of(&d)
+    let e = &a.entries[0]
+    return len(a.entries) == 4 && shard::tar_format_code(e.format) == 0 && shard::kind_code(e.kind) == 0 &&
+        e.type_flag == 0 && len(e.uname) == 0 && e.uid == 1000 &&
+        shard::kind_code(a.entries[1].kind) == 2 && shard::kind_code(a.entries[2].kind) == 1
+}
+
+fn test_gnu_v7_data() -> bool {
+    let d = fx_gnu_v7()
+    let a = tar_of(&d)
+    let bin = entry_data(&a, 3, &d)
+    let want = data_bin()
+    return std::bytes_eq(&bin, &want) && tfield_is(&a, 3, "name", "dir/sub/data.bin")
+}
+
+fn test_oldgnu_sparse_reported() -> bool {
+    let d = fx_gnu_oldgnu_sparse()
+    let a = tar_of(&d)
+    let e = &a.entries[0]
+    return len(a.entries) == 2 && shard::kind_code(e.kind) == 8 && e.sparse && e.real_size == 70003 &&
+        e.size == 371 && e.data_offset == 512
+}
+
+fn test_oldgnu_sparse_skipped_correctly() -> bool {
+    let d = fx_gnu_oldgnu_sparse()
+    let a = tar_of(&d)
+    let h = entry_data(&a, 1, &d)
+    return same(&h, "hello, world\n") && a.entries[1].header_offset == 1024 && !a.entries[1].sparse
+}
+
+fn test_pax_sparse_reported() -> bool {
+    let d = fx_gnu_pax_sparse()
+    let a = tar_of(&d)
+    let e = &a.entries[0]
+    return len(a.entries) == 1 && e.sparse && e.real_size == 70003 && same(&e.name, "sparse") &&
+        shard::kind_code(e.kind) == 0 && e.size == 883
+}
+
+fn test_bsd_pax() -> bool {
+    let d = fx_bsd_pax()
+    let a = tar_of(&d)
+    let n3 = long_n()
+    return len(a.entries) == 4 && a.entries[0].uid == 7 && a.entries[0].gid == 8 && tfield_is(&a, 0, "uname", "u") &&
+        tfield_is(&a, 1, "name", "café.txt") && tname_eq(&a, 3, &n3) &&
+        tfield_is(&a, 2, "link_name", "hello.txt")
+}
+
+fn test_bsd_pax_data() -> bool {
+    let d = fx_bsd_pax()
+    let a = tar_of(&d)
+    let l = entry_data(&a, 3, &d)
+    return same(&l, "long name\n") && a.complete
+}
+
+fn test_base256_ids_and_negative_mtime() -> bool {
+    let d = fx_py_gnu_big()
+    let a = tar_of(&d)
+    let e = &a.entries[0]
+    return e.uid == 3000000000 && e.gid == 5000000 && e.mtime == -100 && e.size == 3
+}
+
+fn test_devices_and_fifo() -> bool {
+    let d = fx_py_gnu_big()
+    let a = tar_of(&d)
+    return shard::kind_code(a.entries[1].kind) == 3 && a.entries[1].dev_major == 8 && a.entries[1].dev_minor == 1 &&
+        shard::kind_code(a.entries[2].kind) == 4 && shard::kind_code(a.entries[3].kind) == 6
+}
+
+fn test_pax_global_applies() -> bool {
+    let d = fx_py_pax_global()
+    let a = tar_of(&d)
+    return len(a.entries) == 2 && tfield_is(&a, 0, "uname", "gl") && tfield_is(&a, 1, "uname", "gl") &&
+        len(a.global_keys) == 2 && tglobal_is(&a, "keys", 0, "comment") && tglobal_is(&a, "values", 0, "global")
+}
+
+fn test_pax_fractional_mtime() -> bool {
+    let d = fx_py_pax_global()
+    let a = tar_of(&d)
+    return a.entries[0].mtime == 1234567890 && a.entries[0].mtime_nanos == 500000000 &&
+        a.entries[1].mtime == 1 && a.entries[1].mtime_nanos == 0
+}
+
+fn test_pax_global_offsets() -> bool {
+    let d = fx_py_pax_global()
+    let a = tar_of(&d)
+    let one = entry_data(&a, 0, &d)
+    return a.entries[0].header_offset == 1024 && a.entries[0].data_offset == 2560 && same(&one, "1")
+}
+
+fn test_tar_find_and_entry_data() -> bool {
+    let d = fx_gnu_gnu()
+    let a = tar_of(&d)
+    var out: bytes = seq_new()
+    return shard::tar_find(&a, &b("hard")) == 1 && shard::tar_find(&a, &b("nope")) == -1 &&
+        !shard::tar_entry_data(&a, 99, &d, &mut out) && !shard::tar_entry_data(&a, -1, &d, &mut out)
+}
+
+fn test_tar_entry_data_short_buffer() -> bool {
+    let d = fx_gnu_gnu()
+    let a = tar_of(&d)
+    var out: bytes = seq_new()
+    return !shard::tar_entry_data(&a, 0, d[0:520], &mut out) && len(out) == 0
+}
+
+fn test_tar_find_last_duplicate() -> bool {
+    let d = fx_gnu_ustar()
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let x = shard::tar_add_file(&mut w, &b("same"), &b("1"), &mut out)
+    let y = shard::tar_add_file(&mut w, &b("same"), &b("2"), &mut out)
+    let f = shard::tar_finish(&mut w, &mut out)
+    let a = tar_of(&out)
+    return shard::tar_find(&a, &b("same")) == 1
+}
+
+fn test_stream_every_chunk_size_same() -> bool {
+    let d = fx_gnu_pax()
+    let whole = tar_events(&d, 1000000)
+    let sizes: [i32; 9] = [1, 2, 3, 100, 511, 512, 513, 1024, 4097]
+    for c in sizes {
+        let got = tar_events(&d, c)
+        if !std::bytes_eq(&got, &whole) { return false }
+    }
+    return std::bytes_find_str(&whole, "END\ncomplete", 0) > 0
+}
+
+fn test_stream_gnu_long_names_bytewise() -> bool {
+    let d = fx_gnu_gnu()
+    let whole = tar_events(&d, 1000000)
+    let one = tar_events(&d, 1)
+    return std::bytes_eq(&one, &whole)
+}
+
+fn test_stream_sparse_chunked() -> bool {
+    let d = fx_gnu_oldgnu_sparse()
+    let whole = tar_events(&d, 1000000)
+    let small = tar_events(&d, 7)
+    return std::bytes_eq(&small, &whole)
+}
+
+fn test_stream_global_pax_chunked() -> bool {
+    let d = fx_py_pax_global()
+    let whole = tar_events(&d, 1000000)
+    let small = tar_events(&d, 13)
+    return std::bytes_eq(&small, &whole)
+}
+
+// ------------------------------------------------- tar: crafted headers
+
+fn one_entry(h: &bytes, data: &str) -> TarEntry {
+    let d = b(data)
+    let arc = one_member(h, &d)
+    let a = tar_of(&arc)
+    if len(a.entries) != 1 { return shard::tar_entry(&b("<wrong count>")) }
+    return shard::tar_entry_clone(&a.entries[0])
+}
+
+fn read_code(arc: &bytes) -> i32 {
+    return code_of(shard::tar_read(arc, &shard::tar_limits()))
+}
+
+fn test_raw_header_baseline() -> bool {
+    let h = hdr("file", '0', 3)
+    let e = one_entry(&h, "abc")
+    return same(&e.name, "file") && e.size == 3 && e.mode == 420 && e.uid == 1000 && e.gid == 100 && e.mtime == 1700000000
+}
+
+fn test_octal_leading_spaces() -> bool {
+    var h = hdr("f", '0', 0)
+    put_text(&mut h, 108, "   1750")
+    fix_sum(&mut h)
+    let e = one_entry(&h, "")
+    return e.uid == 1000
+}
+
+fn test_octal_space_terminated() -> bool {
+    var h = hdr("f", '0', 0)
+    put_text(&mut h, 100, "000644 ")
+    h[107] = ' '
+    fix_sum(&mut h)
+    let e = one_entry(&h, "")
+    return e.mode == 420
+}
+
+fn test_octal_without_terminator() -> bool {
+    var h = hdr("f", '0', 5)
+    put_text(&mut h, 124, "000000000005")
+    fix_sum(&mut h)
+    let e = one_entry(&h, "12345")
+    return e.size == 5
+}
+
+fn test_octal_blank_field_is_zero() -> bool {
+    var h = hdr("f", '0', 0)
+    for i in 108..116 {
+        h[i] = 0
+    }
+    fix_sum(&mut h)
+    let e = one_entry(&h, "")
+    return e.uid == 0
+}
+
+fn test_octal_all_spaces_is_zero() -> bool {
+    var h = hdr("f", '0', 0)
+    for i in 116..124 {
+        h[i] = ' '
+    }
+    fix_sum(&mut h)
+    let e = one_entry(&h, "")
+    return e.gid == 0
+}
+
+fn test_octal_bad_digit() -> bool {
+    var h = hdr("f", '0', 0)
+    put_text(&mut h, 108, "00017x8")
+    fix_sum(&mut h)
+    let arc = one_member(&h, &b(""))
+    return read_code(&arc) == 6 && value_of(shard::tar_read(&arc, &shard::tar_limits())) == 0
+}
+
+fn test_octal_digit_after_space() -> bool {
+    var h = hdr("f", '0', 0)
+    put_text(&mut h, 136, "1234 567")
+    fix_sum(&mut h)
+    let arc = one_member(&h, &b(""))
+    return read_code(&arc) == 6
+}
+
+fn test_octal_eight_is_invalid() -> bool {
+    var h = hdr("f", '0', 0)
+    put_text(&mut h, 100, "0000648")
+    fix_sum(&mut h)
+    let arc = one_member(&h, &b(""))
+    return read_code(&arc) == 6
+}
+
+fn test_base256_positive_size() -> bool {
+    var h = hdr("f", '0', 0)
+    for i in 124..136 {
+        h[i] = 0
+    }
+    h[124] = 128
+    h[135] = 4
+    fix_sum(&mut h)
+    let e = one_entry(&h, "abcd")
+    return e.size == 4
+}
+
+fn test_base256_negative_mtime() -> bool {
+    var h = hdr("f", '0', 0)
+    for i in 136..148 {
+        h[i] = 255
+    }
+    h[147] = 254
+    fix_sum(&mut h)
+    let e = one_entry(&h, "")
+    return e.mtime == -2
+}
+
+fn test_base256_bad_lead_byte() -> bool {
+    var h = hdr("f", '0', 0)
+    h[108] = 129
+    fix_sum(&mut h)
+    let arc = one_member(&h, &b(""))
+    return read_code(&arc) == 6
+}
+
+fn test_base256_overflow_rejected() -> bool {
+    var h = hdr("f", '0', 0)
+    for i in 136..148 {
+        h[i] = 127
+    }
+    h[136] = 128
+    fix_sum(&mut h)
+    let arc = one_member(&h, &b(""))
+    return read_code(&arc) == 6
+}
+
+fn test_base256_negative_size_rejected() -> bool {
+    var h = hdr("f", '0', 0)
+    for i in 124..136 {
+        h[i] = 255
+    }
+    fix_sum(&mut h)
+    let arc = one_member(&h, &b(""))
+    return read_code(&arc) == 9
+}
+
+fn test_checksum_wrong() -> bool {
+    var h = hdr("f", '0', 0)
+    h[0] = 'g'
+    let arc = one_member(&h, &b(""))
+    return read_code(&arc) == 5 && value_of(shard::tar_read(&arc, &shard::tar_limits())) == 0
+}
+
+fn test_checksum_signed_accepted() -> bool {
+    // Old writers summed the bytes as signed chars.
+    var h = hdr("f", '0', 0)
+    h[1] = 200
+    var sum: i64 = 0
+    for i in 0..512 {
+        var c = h[i] as i64
+        if i >= 148 && i < 156 { c = 32 }
+        if c >= 128 { c = c - 256 }
+        sum = sum + c
+    }
+    put_oct(&mut h, 148, 7, sum)
+    h[155] = ' '
+    let e = one_entry(&h, "")
+    return e.name[1] == 200
+}
+
+fn test_checksum_unparseable() -> bool {
+    var h = hdr("f", '0', 0)
+    put_text(&mut h, 148, "zzzzzz")
+    let arc = one_member(&h, &b(""))
+    return read_code(&arc) == 5
+}
+
+fn test_checksum_offset_of_second_member() -> bool {
+    let h1 = hdr("a", '0', 600)
+    var arc = std::clone_bytes(&h1)
+    let d = filled(600, 'x')
+    std::append_bytes(&mut arc, &d)
+    pad_to_block(&mut arc)
+    var h2 = hdr("b", '0', 0)
+    h2[0] = 'c'
+    std::append_bytes(&mut arc, &h2)
+    return read_code(&arc) == 5 && value_of(shard::tar_read(&arc, &shard::tar_limits())) == 1536
+}
+
+fn test_type_flags_all() -> bool {
+    let flags: [u8; 9] = ['0', '1', '2', '3', '4', '5', '6', '7', 'V']
+    let kinds: [i32; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 9]
+    for i in 0..9 {
+        let h = hdr("x", flags[i], 0)
+        let e = one_entry(&h, "")
+        if shard::kind_code(e.kind) != kinds[i] || e.type_flag != flags[i] { return false }
+    }
+    return true
+}
+
+fn test_nul_flag_is_regular() -> bool {
+    let h = hdr("x", 0, 2)
+    let e = one_entry(&h, "hi")
+    return shard::kind_code(e.kind) == 0 && e.size == 2
+}
+
+fn test_regular_with_slash_is_directory() -> bool {
+    let h = hdr("olddir/", '0', 0)
+    let e = one_entry(&h, "")
+    return shard::kind_code(e.kind) == 5
+}
+
+fn test_link_size_ignored() -> bool {
+    // A symbolic link whose header claims data: the size is taken as 0, as tar does.
+    let h = hdr("l", '2', 1000)
+    var arc = std::clone_bytes(&h)
+    let h2 = hdr("next", '0', 0)
+    std::append_bytes(&mut arc, &h2)
+    let z = filled(1024, 0)
+    std::append_bytes(&mut arc, &z)
+    let a = tar_of(&arc)
+    return len(a.entries) == 2 && a.entries[0].size == 0 && tfield_is(&a, 1, "name", "next")
+}
+
+fn test_unknown_flag_data_skipped() -> bool {
+    let h = hdr("vendor", 'Q', 700)
+    var arc = std::clone_bytes(&h)
+    let d = filled(700, 'q')
+    std::append_bytes(&mut arc, &d)
+    pad_to_block(&mut arc)
+    let h2 = hdr("after", '0', 0)
+    std::append_bytes(&mut arc, &h2)
+    let z = filled(1024, 0)
+    std::append_bytes(&mut arc, &z)
+    let a = tar_of(&arc)
+    return len(a.entries) == 2 && a.entries[0].size == 700 && shard::kind_code(a.entries[0].kind) == 9 && tfield_is(&a, 1, "name", "after")
+}
+
+fn test_name_full_100_bytes() -> bool {
+    var h = filled(512, 0)
+    let hd = hdr("", '0', 0)
+    h = std::clone_bytes(&hd)
+    for i in 0..100 {
+        h[i] = 'n'
+    }
+    fix_sum(&mut h)
+    let e = one_entry(&h, "")
+    return len(e.name) == 100
+}
+
+fn test_ustar_prefix_joined() -> bool {
+    var h = hdr("name", '0', 0)
+    put_text(&mut h, 345, "pre/fix")
+    fix_sum(&mut h)
+    let e = one_entry(&h, "")
+    return same(&e.name, "pre/fix/name")
+}
+
+fn test_gnu_magic_ignores_prefix_area() -> bool {
+    var h = hdr("name", '0', 0)
+    put_text(&mut h, 257, "ustar  ")
+    h[264] = 0
+    put_text(&mut h, 345, "junk")
+    fix_sum(&mut h)
+    let e = one_entry(&h, "")
+    return same(&e.name, "name") && shard::tar_format_code(e.format) == 2
+}
+
+fn test_v7_ignores_owner_names() -> bool {
+    var h = hdr("name", '0', 0)
+    for i in 257..265 {
+        h[i] = 0
+    }
+    put_text(&mut h, 265, "owner")
+    fix_sum(&mut h)
+    let e = one_entry(&h, "")
+    return len(e.uname) == 0 && shard::tar_format_code(e.format) == 0
+}
+
+fn test_owner_names_read() -> bool {
+    var h = hdr("name", '0', 0)
+    put_text(&mut h, 265, "bob")
+    put_text(&mut h, 297, "users")
+    put_oct(&mut h, 329, 8, 5)
+    put_oct(&mut h, 337, 8, 9)
+    h[156] = '3'
+    fix_sum(&mut h)
+    let e = one_entry(&h, "")
+    return same(&e.uname, "bob") && same(&e.gname, "users") && e.dev_major == 5 && e.dev_minor == 9
+}
+
+fn test_gnu_long_link() -> bool {
+    let target = filled(300, 't')
+    var arc = hdr("././@LongLink", 'K', 301)
+    std::append_bytes(&mut arc, &target)
+    push(arc, 0)
+    pad_to_block(&mut arc)
+    let h = hdr("sym", '2', 0)
+    std::append_bytes(&mut arc, &h)
+    let z = filled(1024, 0)
+    std::append_bytes(&mut arc, &z)
+    let a = tar_of(&arc)
+    let e = &a.entries[0]
+    return len(a.entries) == 1 && std::bytes_eq(&e.link_name, &target) && e.header_offset == 0 && e.data_offset == 1536
+}
+
+fn test_gnu_long_name_applies_once() -> bool {
+    var arc = hdr("././@LongLink", 'L', 5)
+    std::append_str(&mut arc, "long")
+    push(arc, 0)
+    pad_to_block(&mut arc)
+    let h = hdr("short1", '0', 0)
+    std::append_bytes(&mut arc, &h)
+    let h2 = hdr("short2", '0', 0)
+    std::append_bytes(&mut arc, &h2)
+    let z = filled(1024, 0)
+    std::append_bytes(&mut arc, &z)
+    let a = tar_of(&arc)
+    return tfield_is(&a, 0, "name", "long") && tfield_is(&a, 1, "name", "short2")
+}
+
+fn test_long_name_limit() -> bool {
+    var lim = shard::tar_limits()
+    lim.max_name = 100
+    let body = filled(101, 'n')
+    var arc = hdr("././@LongLink", 'L', 101)
+    std::append_bytes(&mut arc, &body)
+    pad_to_block(&mut arc)
+    let h = hdr("x", '0', 0)
+    std::append_bytes(&mut arc, &h)
+    let r = shard::tar_read(&arc, &lim)
+    let r2 = shard::tar_read(&arc, &shard::tar_limits())
+    return code_of(r) == 3 && value_of(shard::tar_read(&arc, &lim)) == 1 && code_of(r2) == 0
+}
+
+fn test_pax_limit() -> bool {
+    var lim = shard::tar_limits()
+    lim.max_pax = 10
+    let arc = pax_member('x', "16 path=abcdefg\n", "x", "")
+    return code_of(shard::tar_read(&arc, &lim)) == 3 && value_of(shard::tar_read(&arc, &lim)) == 2
+}
+
+fn test_pax_global_total_limit() -> bool {
+    var lim = shard::tar_limits()
+    lim.max_pax = 40
+    let one = pax_member('g', "29 comment=aaaaaaaaaaaaaaaaa\n", "x", "")
+    var two = pax_member('g', "29 comment=aaaaaaaaaaaaaaaaa\n", "x", "")
+    // Two global headers with different keys pass the per-header size but not the total.
+    let g2 = pax_member('g', "29 other00=aaaaaaaaaaaaaaaaa\n", "y", "")
+    let cut = len(two) - 1024
+    var both = std::clone_bytes(two[0:cut])
+    std::append_bytes(&mut both, &g2)
+    return code_of(shard::tar_read(&one, &lim)) == 0 && code_of(shard::tar_read(&both, &lim)) == 3
+}
+
+fn test_pax_path_and_linkpath() -> bool {
+    let arc = pax_member('x', "17 path=from/pax\n21 linkpath=the/link\n", "header", "")
+    let a = tar_of(&arc)
+    return tfield_is(&a, 0, "name", "from/pax") && tfield_is(&a, 0, "link_name", "the/link") && shard::tar_format_code(a.entries[0].format) == 3
+}
+
+fn test_pax_size_overrides() -> bool {
+    let arc = pax_member('x', "10 size=5\n", "f", "hello")
+    // The header says 5 as well; check a pax size different from the header's.
+    var h = hdr("PaxHeaders/x", 'x', 10)
+    std::append_str(&mut h, "10 size=7\n")
+    pad_to_block(&mut h)
+    let m = hdr("f", '0', 0)
+    std::append_bytes(&mut h, &m)
+    std::append_str(&mut h, "sevenB!")
+    pad_to_block(&mut h)
+    let z = filled(1024, 0)
+    std::append_bytes(&mut h, &z)
+    let a = tar_of(&h)
+    let d = entry_data(&a, 0, &h)
+    return a.entries[0].size == 7 && same(&d, "sevenB!") && code_of(shard::tar_read(&arc, &shard::tar_limits())) == 0
+}
+
+fn test_pax_uid_gid_names() -> bool {
+    let arc = pax_member('x', "16 uid=99999999\n12 gid=1234\n13 uname=joe\n13 gname=grp\n", "f", "")
+    let a = tar_of(&arc)
+    let e = &a.entries[0]
+    return e.uid == 99999999 && e.gid == 1234 && same(&e.uname, "joe") && same(&e.gname, "grp")
+}
+
+fn test_pax_negative_fraction_mtime() -> bool {
+    let arc = pax_member('x', "15 mtime=-1.25\n", "f", "")
+    let a = tar_of(&arc)
+    return a.entries[0].mtime == -2 && a.entries[0].mtime_nanos == 750000000
+}
+
+fn test_pax_mtime_long_fraction_truncated() -> bool {
+    let arc = pax_member('x', "26 mtime=10.1234567891234\n", "f", "")
+    let a = tar_of(&arc)
+    return a.entries[0].mtime == 10 && a.entries[0].mtime_nanos == 123456789
+}
+
+fn test_pax_bad_mtime() -> bool {
+    let arc = pax_member('x', "13 mtime=1x2\n", "f", "")
+    return read_code(&arc) == 8
+}
+
+fn test_pax_bad_size_value() -> bool {
+    let arc = pax_member('x', "11 size=-5\n", "f", "")
+    return read_code(&arc) == 8
+}
+
+fn test_pax_bad_uid_value() -> bool {
+    let arc = pax_member('x', "8 uid=x\n", "f", "")
+    return read_code(&arc) == 8
+}
+
+fn test_pax_length_too_long() -> bool {
+    let arc = pax_member('x', "99 path=x\n", "f", "")
+    return read_code(&arc) == 8
+}
+
+fn test_pax_length_wrong_newline() -> bool {
+    let arc = pax_member('x', "10 path=xy\n", "f", "")
+    return read_code(&arc) == 8
+}
+
+fn test_pax_missing_equals() -> bool {
+    let arc = pax_member('x', "9 pathxy\n", "f", "")
+    return read_code(&arc) == 8
+}
+
+fn test_pax_empty_key() -> bool {
+    let arc = pax_member('x', "6 =xy\n", "f", "")
+    return read_code(&arc) == 8
+}
+
+fn test_pax_no_length() -> bool {
+    let arc = pax_member('x', " path=x\n", "f", "")
+    return read_code(&arc) == 8
+}
+
+fn test_pax_huge_length() -> bool {
+    let arc = pax_member('x', "99999999999999999999 path=x\n", "f", "")
+    return read_code(&arc) == 8
+}
+
+fn test_pax_error_offset_is_header() -> bool {
+    let arc = pax_member('x', "6 =xy\n", "f", "")
+    return value_of(shard::tar_read(&arc, &shard::tar_limits())) == 0
+}
+
+fn test_pax_empty_value_ignored() -> bool {
+    let arc = pax_member('x', "9 uname=\n", "f", "")
+    let a = tar_of(&arc)
+    return tfield_is(&a, 0, "uname", "") && len(a.entries) == 1
+}
+
+fn test_pax_later_record_wins() -> bool {
+    let arc = pax_member('x', "12 path=one\n12 path=two\n", "f", "")
+    let a = tar_of(&arc)
+    return tfield_is(&a, 0, "name", "two")
+}
+
+fn test_pax_local_beats_global() -> bool {
+    var arc = hdr("g", 'g', 13)
+    std::append_str(&mut arc, "13 uname=glo\n")
+    pad_to_block(&mut arc)
+    let rest = pax_member('x', "13 uname=loc\n", "f", "")
+    std::append_bytes(&mut arc, &rest)
+    let a = tar_of(&arc)
+    return tfield_is(&a, 0, "uname", "loc")
+}
+
+fn test_pax_local_applies_once() -> bool {
+    var arc = pax_member('x', "13 uname=loc\n", "f", "")
+    let cut = len(arc) - 1024
+    var two = std::clone_bytes(arc[0:cut])
+    let h = hdr("g2", '0', 0)
+    std::append_bytes(&mut two, &h)
+    let z = filled(1024, 0)
+    std::append_bytes(&mut two, &z)
+    let a = tar_of(&two)
+    return tfield_is(&a, 0, "uname", "loc") && tfield_is(&a, 1, "uname", "") && shard::tar_format_code(a.entries[1].format) == 1
+}
+
+fn test_pax_unknown_keys_kept() -> bool {
+    let arc = pax_member('x', "27 SCHILY.xattr.user.k=val\n", "f", "")
+    let a = tar_of(&arc)
+    let e = &a.entries[0]
+    return len(e.pax_keys) == 1 && same(&e.pax_keys[0], "SCHILY.xattr.user.k") && same(&e.pax_values[0], "val")
+}
+
+fn test_solaris_X_treated_as_pax() -> bool {
+    let arc = pax_member('X', "12 path=sol\n", "f", "")
+    let a = tar_of(&arc)
+    return tfield_is(&a, 0, "name", "sol")
+}
+
+fn test_end_marker_complete() -> bool {
+    let h = hdr("f", '0', 0)
+    let arc = one_member(&h, &b(""))
+    let a = tar_of(&arc)
+    return a.complete
+}
+
+fn test_missing_end_marker() -> bool {
+    let h = hdr("f", '0', 3)
+    var arc = std::clone_bytes(&h)
+    std::append_str(&mut arc, "abc")
+    pad_to_block(&mut arc)
+    let a = tar_of(&arc)
+    return !a.complete && len(a.entries) == 1
+}
+
+fn test_single_zero_block_incomplete() -> bool {
+    let h = hdr("f", '0', 0)
+    var arc = std::clone_bytes(&h)
+    let z = filled(512, 0)
+    std::append_bytes(&mut arc, &z)
+    let a = tar_of(&arc)
+    return !a.complete && len(a.entries) == 1
+}
+
+fn test_after_end_ignored() -> bool {
+    let h = hdr("f", '0', 0)
+    var arc = one_member(&h, &b(""))
+    std::append_str(&mut arc, "garbage after the end of the archive")
+    let a = tar_of(&arc)
+    return a.complete && len(a.entries) == 1
+}
+
+fn test_empty_input() -> bool {
+    let none: bytes = seq_new()
+    let a = tar_of(&none)
+    return len(a.entries) == 0 && !a.complete
+}
+
+fn test_only_end_marker() -> bool {
+    let z = filled(1024, 0)
+    let a = tar_of(&z)
+    return len(a.entries) == 0 && a.complete
+}
+
+fn test_truncated_in_header() -> bool {
+    let h = hdr("f", '0', 0)
+    let arc = one_member(&h, &b(""))
+    let r = shard::tar_read(arc[0:300], &shard::tar_limits())
+    return code_of(r) == 1 && value_of(shard::tar_read(arc[0:300], &shard::tar_limits())) == 300
+}
+
+fn test_truncated_in_data() -> bool {
+    let h = hdr("f", '0', 100)
+    let d = filled(100, 'a')
+    let arc = one_member(&h, &d)
+    return code_of(shard::tar_read(arc[0:560], &shard::tar_limits())) == 1
+}
+
+fn test_truncated_in_padding() -> bool {
+    let h = hdr("f", '0', 100)
+    let d = filled(100, 'a')
+    let arc = one_member(&h, &d)
+    return code_of(shard::tar_read(arc[0:700], &shard::tar_limits())) == 1 && code_of(shard::tar_read(arc[0:1024], &shard::tar_limits())) == 0
+}
+
+fn test_truncated_in_pax() -> bool {
+    let arc = pax_member('x', "17 path=from/pax\n", "f", "")
+    return code_of(shard::tar_read(arc[0:520], &shard::tar_limits())) == 1
+}
+
+fn test_truncation_sweep_never_traps() -> bool {
+    let d = fx_gnu_pax()
+    var errors = 0
+    var i = 0
+    while i <= len(d) {
+        let c = code_of(shard::tar_read(d[0:i], &shard::tar_limits()))
+        if c != 0 && c != 1 { return false }
+        if c == 1 { errors = errors + 1 }
+        i = i + 37
+    }
+    return errors > 100
+}
+
+fn test_truncation_every_byte_of_headers() -> bool {
+    let d = fx_gnu_gnu()
+    for i in 0..6000 {
+        let c = code_of(shard::tar_read(d[0:i], &shard::tar_limits()))
+        if c != 0 && c != 1 { return false }
+    }
+    return true
+}
+
+fn test_mutation_sweep_never_traps() -> bool {
+    let d = fx_gnu_pax()
+    var errors = 0
+    for i in 0..4096 {
+        var m = std::clone_bytes(&d)
+        m[i] = m[i] ^ 85
+        let c = tar_stream_code(&m, 1000000)
+        if c != 0 { errors = errors + 1 }
+    }
+    return errors > 1000
+}
+
+fn test_mutation_sweep_crafted_pax() -> bool {
+    let d = pax_member('x', "30 mtime=10.1234567891234\n18 path=from/pax\n", "f", "data")
+    for i in 0..1024 {
+        let vals: [u8; 4] = [0, 255, '9', '=']
+        for v in vals {
+            var m = std::clone_bytes(&d)
+            m[i] = v
+            let c = tar_stream_code(&m, 100)
+        }
+    }
+    return true
+}
+
+fn test_reader_pos_out_of_range() -> bool {
+    var r = shard::tar_reader_new(&shard::tar_limits())
+    let chunk = filled(10, 0)
+    return code_of(shard::tar_reader_step(&mut r, &chunk, 11)) == 4 && code_of(shard::tar_reader_step(&mut r, &chunk, -1)) == 4
+}
+
+fn test_reader_counts() -> bool {
+    let d = fx_gnu_gnu()
+    var r = shard::tar_reader_new(&shard::tar_limits())
+    var pos = 0
+    var going = true
+    while going {
+        match shard::tar_reader_step(&mut r, &d, pos) {
+            Ok(s) => {
+                pos = s.next
+                let ev = shard::tar_event_code(s.event)
+                if ev == 0 || ev == 4 { going = false }
+            }
+            Err(e) => { return false }
+        }
+    }
+    return r.entries == 9 && r.complete && r.offset % 512 == 0 && r.offset > 9216
+}
+
+fn test_reader_end_is_sticky() -> bool {
+    let z = filled(2048, 0)
+    var r = shard::tar_reader_new(&shard::tar_limits())
+    match shard::tar_reader_step(&mut r, &z, 0) {
+        Ok(s) => {
+            if shard::tar_event_code(s.event) != 4 { return false }
+        }
+        Err(e) => { return false }
+    }
+    match shard::tar_reader_step(&mut r, &z, 0) {
+        Ok(s) => { return shard::tar_event_code(s.event) == 4 && ok(shard::tar_reader_finish(&mut r)) }
+        Err(e) => { return false }
+    }
+}
+
+// ------------------------------------------------------------ tar writer
+
+fn write_one(e: &TarEntry, data: &[u8]) -> bytes {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let a = shard::tar_add(&mut w, e, data, &mut out)
+    let f = shard::tar_finish(&mut w, &mut out)
+    return out
+}
+
+fn round_trip(e: &TarEntry, data: &[u8]) -> TarEntry {
+    let arc = write_one(e, data)
+    let a = tar_of(&arc)
+    if len(a.entries) != 1 { return shard::tar_entry(&b("<count>")) }
+    return shard::tar_entry_clone(&a.entries[0])
+}
+
+fn has_pax(arc: &bytes) -> bool {
+    return arc[156] == 'x'
+}
+
+fn test_writer_basic_ustar() -> bool {
+    let e = shard::tar_entry(&b("hello.txt"))
+    let arc = write_one(&e, &b("hi\n"))
+    let a = tar_of(&arc)
+    let d = entry_data(&a, 0, &arc)
+    return len(arc) == 10240 && !has_pax(&arc) && same(&d, "hi\n") && shard::tar_format_code(a.entries[0].format) == 1 &&
+        a.entries[0].mode == 420 && a.complete
+}
+
+fn test_writer_header_bytes() -> bool {
+    let e = shard::tar_entry(&b("a"))
+    let arc = write_one(&e, &b("x"))
+    // "ustar\000", mode "0000644\0", size "00000000001\0", checksum "%06o\0 ".
+    return same(arc[257:265], "ustar\x0000") && same(arc[100:108], "0000644\x00") &&
+        same(arc[124:136], "00000000001\x00") && arc[154] == 0 && arc[155] == ' '
+}
+
+fn test_writer_deterministic() -> bool {
+    var e = shard::tar_entry(&b("dir/file"))
+    e.mtime = 1234
+    let one = write_one(&e, &b("same"))
+    let two = write_one(&e, &b("same"))
+    return std::bytes_eq(&one, &two)
+}
+
+fn test_writer_record_padding() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let d = filled(10000, 'z')
+    let a = shard::tar_add_file(&mut w, &b("big"), &d, &mut out)
+    let f = shard::tar_finish(&mut w, &mut out)
+    return len(out) == 20480 && w.offset == 20480 && w.entries == 1
+}
+
+fn test_writer_record_blocks_one() -> bool {
+    var w = shard::tar_writer_new()
+    w.record_blocks = 1
+    var out: bytes = seq_new()
+    let a = shard::tar_add_file(&mut w, &b("f"), &b("12345"), &mut out)
+    let f = shard::tar_finish(&mut w, &mut out)
+    return len(out) == 512 + 512 + 1024
+}
+
+fn test_writer_empty_archive() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let f = shard::tar_finish(&mut w, &mut out)
+    let a = tar_of(&out)
+    return len(out) == 10240 && len(a.entries) == 0 && a.complete
+}
+
+fn test_writer_name_100_fits() -> bool {
+    let n = filled(100, 'a')
+    let e = shard::tar_entry(&n)
+    let arc = write_one(&e, &b(""))
+    let back = first_name(&arc)
+    return !has_pax(&arc) && std::bytes_eq(&back, &n)
+}
+
+fn test_writer_prefix_split() -> bool {
+    var n = filled(150, 'p')
+    push(n, '/')
+    let tail = filled(100, 'n')
+    std::append_bytes(&mut n, &tail)
+    let e = shard::tar_entry(&n)
+    let arc = write_one(&e, &b(""))
+    let back = first_name(&arc)
+    return !has_pax(&arc) && std::bytes_eq(&back, &n) && arc[345] == 'p' && arc[0] == 'n'
+}
+
+fn test_writer_256_limit_uses_pax_beyond() -> bool {
+    var n = filled(155, 'p')
+    push(n, '/')
+    let tail = filled(100, 'n')
+    std::append_bytes(&mut n, &tail)
+    let e = shard::tar_entry(&n)
+    let arc = write_one(&e, &b(""))
+    var n2 = filled(156, 'p')
+    push(n2, '/')
+    std::append_bytes(&mut n2, &tail)
+    let e2 = shard::tar_entry(&n2)
+    let arc2 = write_one(&e2, &b(""))
+    let back2 = first_name(&arc2)
+    return len(n) == 256 && !has_pax(&arc) && has_pax(&arc2) && std::bytes_eq(&back2, &n2)
+}
+
+fn test_writer_long_component_pax() -> bool {
+    let n = filled(150, 'q')
+    let e = shard::tar_entry(&n)
+    let arc = write_one(&e, &b("data"))
+    let a = tar_of(&arc)
+    let d = entry_data(&a, 0, &arc)
+    return has_pax(&arc) && tname_eq(&a, 0, &n) && same(&d, "data") && shard::tar_format_code(a.entries[0].format) == 3
+}
+
+fn test_writer_very_long_name() -> bool {
+    var n: bytes = seq_new()
+    for i in 0..200 {
+        std::append_str(&mut n, "dir/")
+    }
+    std::append_str(&mut n, "f")
+    let e = shard::tar_entry(&n)
+    let back = round_trip(&e, &b("x"))
+    return std::bytes_eq(&back.name, &n)
+}
+
+fn test_writer_non_ascii_name_pax() -> bool {
+    let e = shard::tar_entry(&b("naïve/日本.txt"))
+    let arc = write_one(&e, &b(""))
+    let back = first_name(&arc)
+    return has_pax(&arc) && same(&back, "naïve/日本.txt")
+}
+
+fn test_writer_pax_header_name() -> bool {
+    let e = shard::tar_entry(&b("dir/naïve"))
+    let arc = write_one(&e, &b(""))
+    return same(arc[0:17], "PaxHeaders/na__ve")
+}
+
+fn test_writer_long_link_pax() -> bool {
+    let target = filled(120, 'L')
+    let e = shard::tar_symlink_entry(&b("ln"), &target)
+    let back = round_trip(&e, &b(""))
+    return std::bytes_eq(&back.link_name, &target) && shard::kind_code(back.kind) == 2 && back.mode == 511
+}
+
+fn test_writer_big_ids_pax() -> bool {
+    var e = shard::tar_entry(&b("f"))
+    e.uid = 2097152
+    e.gid = 4000000000
+    let back = round_trip(&e, &b(""))
+    var e2 = shard::tar_entry(&b("f"))
+    e2.uid = 2097151
+    let arc2 = write_one(&e2, &b(""))
+    return back.uid == 2097152 && back.gid == 4000000000 && !has_pax(&arc2)
+}
+
+fn test_writer_negative_uid_pax() -> bool {
+    var e = shard::tar_entry(&b("f"))
+    e.uid = -5
+    let back = round_trip(&e, &b(""))
+    return back.uid == -5
+}
+
+fn test_writer_long_owner_names() -> bool {
+    var e = shard::tar_entry(&b("f"))
+    e.uname = filled(32, 'u')
+    e.gname = filled(33, 'g')
+    let arc = write_one(&e, &b(""))
+    let back = round_trip(&e, &b(""))
+    return has_pax(&arc) && std::bytes_eq(&back.uname, &e.uname) && std::bytes_eq(&back.gname, &e.gname)
+}
+
+fn test_writer_owner_names_32_fit() -> bool {
+    var e = shard::tar_entry(&b("f"))
+    e.uname = filled(32, 'u')
+    let arc = write_one(&e, &b(""))
+    let back = round_trip(&e, &b(""))
+    return !has_pax(&arc) && std::bytes_eq(&back.uname, &e.uname)
+}
+
+fn test_writer_fractional_mtime() -> bool {
+    var e = shard::tar_entry(&b("f"))
+    e.mtime = 1700000000
+    e.mtime_nanos = 120000000
+    let back = round_trip(&e, &b(""))
+    return back.mtime == 1700000000 && back.mtime_nanos == 120000000
+}
+
+fn test_writer_negative_mtime() -> bool {
+    var e = shard::tar_entry(&b("f"))
+    e.mtime = -86400
+    let back = round_trip(&e, &b(""))
+    var e2 = shard::tar_entry(&b("f"))
+    e2.mtime = -2
+    e2.mtime_nanos = 500000000
+    let back2 = round_trip(&e2, &b(""))
+    return back.mtime == -86400 && back.mtime_nanos == 0 && back2.mtime == -2 && back2.mtime_nanos == 500000000
+}
+
+fn test_writer_negative_fraction_near_zero() -> bool {
+    var e = shard::tar_entry(&b("f"))
+    e.mtime = -1
+    e.mtime_nanos = 1
+    let back = round_trip(&e, &b(""))
+    return back.mtime == -1 && back.mtime_nanos == 1
+}
+
+fn test_writer_huge_mtime() -> bool {
+    var e = shard::tar_entry(&b("f"))
+    e.mtime = 8589934592
+    let arc = write_one(&e, &b(""))
+    let back = round_trip(&e, &b(""))
+    var e2 = shard::tar_entry(&b("f"))
+    e2.mtime = 8589934591
+    let arc2 = write_one(&e2, &b(""))
+    return has_pax(&arc) && back.mtime == 8589934592 && !has_pax(&arc2)
+}
+
+fn test_writer_size_8gib_uses_pax() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let e = shard::tar_entry(&b("huge"))
+    let r = shard::tar_begin(&mut w, &e, 8589934592, &mut out)
+    // Read just the headers back with a streaming reader.
+    var rd = shard::tar_reader_new(&shard::tar_limits())
+    match shard::tar_reader_step(&mut rd, &out, 0) {
+        Ok(s) => { return ok(r) && shard::tar_event_code(s.event) == 1 && rd.entry.size == 8589934592 && has_pax(&out) }
+        Err(e2) => { return false }
+    }
+}
+
+fn test_writer_size_below_8gib_ustar() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let e = shard::tar_entry(&b("big"))
+    let r = shard::tar_begin(&mut w, &e, 8589934591, &mut out)
+    return ok(r) && !has_pax(&out) && same(out[124:136], "77777777777\x00")
+}
+
+fn test_writer_extra_pax_keys() -> bool {
+    var e = shard::tar_entry(&b("f"))
+    push(e.pax_keys, b("SCHILY.xattr.user.a"))
+    push(e.pax_values, b("v1"))
+    let back = round_trip(&e, &b(""))
+    return len(back.pax_keys) == 1 && same(&back.pax_keys[0], "SCHILY.xattr.user.a") && same(&back.pax_values[0], "v1")
+}
+
+fn test_writer_pax_record_length_boundary() -> bool {
+    // Values whose record length crosses from 2 to 3 digits.
+    for n in 80..100 {
+        var e = shard::tar_entry(&b("f"))
+        push(e.pax_keys, b("k"))
+        push(e.pax_values, filled(n, 'v'))
+        let back = round_trip(&e, &b(""))
+        if len(back.pax_values) != 1 { return false }
+        let v = &back.pax_values[0]
+        if len(v) != n { return false }
+    }
+    return true
+}
+
+fn test_writer_bad_pax_key() -> bool {
+    var e = shard::tar_entry(&b("f"))
+    push(e.pax_keys, b("a=b"))
+    push(e.pax_values, b("v"))
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    var e2 = shard::tar_entry(&b("f"))
+    push(e2.pax_keys, b("k"))
+    return code_of(shard::tar_add(&mut w, &e, &b(""), &mut out)) == 4 && code_of(shard::tar_add(&mut w, &e2, &b(""), &mut out)) == 4
+}
+
+fn test_writer_dir_gets_slash() -> bool {
+    let e = shard::tar_dir_entry(&b("d"))
+    let arc = write_one(&e, &b(""))
+    let a = tar_of(&arc)
+    return tfield_is(&a, 0, "name", "d/") && shard::kind_code(a.entries[0].kind) == 5 && a.entries[0].mode == 493
+}
+
+fn test_writer_dir_keeps_one_slash() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let r = shard::tar_add_dir(&mut w, &b("d/"), &mut out)
+    let f = shard::tar_finish(&mut w, &mut out)
+    let a = tar_of(&out)
+    return tfield_is(&a, 0, "name", "d/")
+}
+
+fn test_writer_links() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let r1 = shard::tar_add_file(&mut w, &b("t"), &b("x"), &mut out)
+    let r2 = shard::tar_add_symlink(&mut w, &b("s"), &b("t"), &mut out)
+    let r3 = shard::tar_add_hardlink(&mut w, &b("h"), &b("t"), &mut out)
+    let f = shard::tar_finish(&mut w, &mut out)
+    let a = tar_of(&out)
+    return len(a.entries) == 3 && shard::kind_code(a.entries[1].kind) == 2 && shard::kind_code(a.entries[2].kind) == 1 &&
+        tfield_is(&a, 2, "link_name", "t")
+}
+
+fn test_writer_device_and_fifo() -> bool {
+    var e = shard::tar_entry(&b("dev"))
+    e.kind = EntryKind::CharDevice
+    e.dev_major = 4
+    e.dev_minor = 64
+    let back = round_trip(&e, &b(""))
+    var f = shard::tar_entry(&b("fifo"))
+    f.kind = EntryKind::Fifo
+    let backf = round_trip(&f, &b(""))
+    return shard::kind_code(back.kind) == 3 && back.dev_major == 4 && back.dev_minor == 64 && shard::kind_code(backf.kind) == 6
+}
+
+fn test_writer_device_number_too_big() -> bool {
+    var e = shard::tar_entry(&b("dev"))
+    e.kind = EntryKind::BlockDevice
+    e.dev_major = 2097152
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let r = shard::tar_add(&mut w, &e, &b(""), &mut out)
+    return code_of(r) == 3 && len(out) == 0
+}
+
+fn test_writer_unknown_kind_custom_flag() -> bool {
+    var e = shard::tar_entry(&b("v"))
+    e.kind = EntryKind::Unknown
+    e.type_flag = 'D'
+    let back = round_trip(&e, &b("dump"))
+    return back.type_flag == 'D' && shard::kind_code(back.kind) == 9 && back.size == 4
+}
+
+fn test_writer_refuses_reserved_flags() -> bool {
+    var e = shard::tar_entry(&b("v"))
+    e.kind = EntryKind::Unknown
+    e.type_flag = 'x'
+    var s = shard::tar_entry(&b("s"))
+    s.kind = EntryKind::Sparse
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    return code_of(shard::tar_add(&mut w, &e, &b(""), &mut out)) == 4 && code_of(shard::tar_add(&mut w, &s, &b(""), &mut out)) == 4
+}
+
+fn test_writer_contiguous() -> bool {
+    var e = shard::tar_entry(&b("c"))
+    e.kind = EntryKind::Contiguous
+    let back = round_trip(&e, &b("abc"))
+    return shard::kind_code(back.kind) == 7 && back.size == 3
+}
+
+fn test_writer_mode_masked() -> bool {
+    var e = shard::tar_entry(&b("f"))
+    e.mode = 33261
+    let back = round_trip(&e, &b(""))
+    return back.mode == 33261
+}
+
+fn test_writer_streamed_member() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let e = shard::tar_entry(&b("s"))
+    let data = pattern(3000, 1)
+    let r = shard::tar_begin(&mut w, &e, 3000, &mut out)
+    var p = 0
+    while p < 3000 {
+        let q = p + 7
+        var end = q
+        if end > 3000 { end = 3000 }
+        let x = shard::tar_write(&mut w, data[p:end], &mut out)
+        p = end
+    }
+    let en = shard::tar_end(&mut w, &mut out)
+    let f = shard::tar_finish(&mut w, &mut out)
+    let a = tar_of(&out)
+    let back = entry_data(&a, 0, &out)
+    return ok(r) && ok(en) && std::bytes_eq(&back, &data) && w.offset == (len(out) as i64)
+}
+
+fn test_writer_out_emptied_between_calls() -> bool {
+    var w = shard::tar_writer_new()
+    var all: bytes = seq_new()
+    var out: bytes = seq_new()
+    let e = shard::tar_entry(&b("s"))
+    let r = shard::tar_begin(&mut w, &e, 4, &mut out)
+    std::append_bytes(&mut all, &out)
+    out = seq_new()
+    let x = shard::tar_write(&mut w, &b("ab"), &mut out)
+    std::append_bytes(&mut all, &out)
+    out = seq_new()
+    let y = shard::tar_write(&mut w, &b("cd"), &mut out)
+    let z = shard::tar_end(&mut w, &mut out)
+    let f = shard::tar_finish(&mut w, &mut out)
+    std::append_bytes(&mut all, &out)
+    let a = tar_of(&all)
+    let d = entry_data(&a, 0, &all)
+    return same(&d, "abcd") && w.offset == (len(all) as i64)
+}
+
+fn test_writer_misuse_begin_twice() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let e = shard::tar_entry(&b("a"))
+    let r = shard::tar_begin(&mut w, &e, 1, &mut out)
+    return code_of(shard::tar_begin(&mut w, &e, 1, &mut out)) == 4 && value_of(shard::tar_begin(&mut w, &e, 1, &mut out)) == 1
+}
+
+fn test_writer_misuse_write_without_begin() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    return value_of(shard::tar_write(&mut w, &b("x"), &mut out)) == 2 && value_of(shard::tar_end(&mut w, &mut out)) == 2
+}
+
+fn test_writer_misuse_too_much_data() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let e = shard::tar_entry(&b("a"))
+    let r = shard::tar_begin(&mut w, &e, 3, &mut out)
+    let before = len(out)
+    return value_of(shard::tar_write(&mut w, &b("abcd"), &mut out)) == 3 && len(out) == before
+}
+
+fn test_writer_misuse_too_little_data() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let e = shard::tar_entry(&b("a"))
+    let r = shard::tar_begin(&mut w, &e, 3, &mut out)
+    let x = shard::tar_write(&mut w, &b("ab"), &mut out)
+    return value_of(shard::tar_end(&mut w, &mut out)) == 4 && value_of(shard::tar_finish(&mut w, &mut out)) == 1
+}
+
+fn test_writer_misuse_after_finish() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let f = shard::tar_finish(&mut w, &mut out)
+    return value_of(shard::tar_finish(&mut w, &mut out)) == 5 && value_of(shard::tar_add_file(&mut w, &b("x"), &b(""), &mut out)) == 5
+}
+
+fn test_writer_misuse_bad_names() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    var nul = b("a")
+    push(nul, 0)
+    let empty: bytes = seq_new()
+    return value_of(shard::tar_add_file(&mut w, &empty, &b(""), &mut out)) == 6 &&
+        value_of(shard::tar_add_file(&mut w, &nul, &b(""), &mut out)) == 6 &&
+        value_of(shard::tar_add_symlink(&mut w, &b("s"), &empty, &mut out)) == 6 && len(out) == 0
+}
+
+fn test_writer_misuse_dir_with_data() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let e = shard::tar_dir_entry(&b("d"))
+    return value_of(shard::tar_add(&mut w, &e, &b("data"), &mut out)) == 7 && len(out) == 0
+}
+
+fn test_writer_misuse_bad_nanos() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    var e = shard::tar_entry(&b("f"))
+    e.mtime_nanos = 1000000000
+    return value_of(shard::tar_add(&mut w, &e, &b(""), &mut out)) == 7
+}
+
+fn test_writer_misuse_negative_size() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let e = shard::tar_entry(&b("f"))
+    return value_of(shard::tar_begin(&mut w, &e, -1, &mut out)) == 7
+}
+
+fn test_writer_many_members_round_trip() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    for i in 0..200 {
+        var n = b("dir/file-")
+        std::append_i64_decimal(&mut n, i as i64)
+        let d = pattern(i * 13, i)
+        let r = shard::tar_add_file(&mut w, &n, &d, &mut out)
+    }
+    let f = shard::tar_finish(&mut w, &mut out)
+    let a = tar_of(&out)
+    if len(a.entries) != 200 { return false }
+    for i in 0..200 {
+        let d = entry_data(&a, i, &out)
+        let want = pattern(i * 13, i)
+        if !std::bytes_eq(&d, &want) { return false }
+    }
+    return true
+}
+
+fn test_writer_reader_chunked_round_trip() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    for i in 0..20 {
+        var n = filled(90 + i * 5, 'n')
+        push(n, '/')
+        std::append_i64_decimal(&mut n, i as i64)
+        let d = pattern(i * 100, i)
+        let r = shard::tar_add_file(&mut w, &n, &d, &mut out)
+    }
+    let f = shard::tar_finish(&mut w, &mut out)
+    let whole = tar_events(&out, 1000000)
+    let small = tar_events(&out, 3)
+    return std::bytes_eq(&whole, &small) && std::bytes_find_str(&whole, "complete", 0) > 0
+}
+
+fn test_writer_tar_gz_round_trip() -> bool {
+    // tar through tuff's gzip and back through the streaming reader.
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let d = text_data(50000)
+    let r = shard::tar_add_file(&mut w, &b("t.txt"), &d, &mut out)
+    let f = shard::tar_finish(&mut w, &mut out)
+    var gz: bytes = seq_new()
+    tuff::gzip_compress(&out, &tuff::gzip_options(), &mut gz)
+    var z = tuff::inflater_new(Format::Gzip, tuff::unlimited())
+    var rd = shard::tar_reader_new(&shard::tar_limits())
+    var got: bytes = seq_new()
+    var at = 0
+    var ended = false
+    while at < len(gz) {
+        var e = at + 1000
+        if e > len(gz) { e = len(gz) }
+        var plain: bytes = seq_new()
+        match tuff::inflater_write(&mut z, gz[at:e], &mut plain) {
+            Ok(done) => { }
+            Err(err) => { return false }
+        }
+        var pos = 0
+        var going = true
+        while going {
+            match shard::tar_reader_step(&mut rd, &plain, pos) {
+                Ok(s) => {
+                    pos = s.next
+                    let ev = shard::tar_event_code(s.event)
+                    if ev == 2 { std::append_byte_slice(&mut got, plain[s.start:s.end]) }
+                    if ev == 0 { going = false }
+                    if ev == 4 {
+                        going = false
+                        ended = true
+                    }
+                }
+                Err(err) => { return false }
+            }
+        }
+        at = e
+    }
+    return ended && std::bytes_eq(&got, &d)
+}
+
+// ---------------------------------------------------- zip: real archives
+
+fn zname_is(z: &ZipReader, i: i32, want: &str) -> bool {
+    let e = &z.entries[i]
+    return same(&e.name, want)
+}
+
+fn zraw_is(z: &ZipReader, i: i32, want: &[u8]) -> bool {
+    let e = &z.entries[i]
+    return std::bytes_eq(&e.raw_name, want)
+}
+
+fn zcomment_is(z: &ZipReader, i: i32, want: &str) -> bool {
+    let e = &z.entries[i]
+    return same(&e.comment, want)
+}
+
+fn test_zip_basic_listing() -> bool {
+    let z = zip_of(fx_zip_basic())
+    return len(z.entries) == 8 && zname_is(&z, 0, "hello.txt") && zname_is(&z, 1, "link") && zname_is(&z, 2, "dir/") &&
+        zname_is(&z, 5, "dir/sub/data.bin") && zname_is(&z, 7, "café.txt") && same(&z.comment, "archive comment") && !z.zip64
+}
+
+fn test_zip_basic_fields() -> bool {
+    let z = zip_of(fx_zip_basic())
+    let e = &z.entries[0]
+    return e.method == 0 && e.size == 13 && e.compressed_size == 13 && e.crc32 == 4096029779 && e.year == 2023 &&
+        e.month == 11 && e.day == 14 && e.hour == 17 && e.minute == 13 && e.second == 20 && e.unix_mode == 33188 &&
+        (e.made_by >> 8) == 3 && !e.mtime_utc && e.uid == -1 && e.header_offset == 0
+}
+
+fn test_zip_basic_kinds() -> bool {
+    let z = zip_of(fx_zip_basic())
+    return z.entries[1].is_symlink && z.entries[1].unix_mode == 41471 && z.entries[2].is_dir && z.entries[3].is_dir &&
+        !z.entries[0].is_dir && z.entries[5].method == 8 && z.entries[5].compressed_size == 278
+}
+
+fn test_zip_basic_utf8_flag() -> bool {
+    let z = zip_of(fx_zip_basic())
+    return z.entries[7].utf8 && !z.entries[0].utf8 && (z.entries[7].flags & 2048) != 0
+}
+
+fn test_zip_basic_extract() -> bool {
+    var z = zip_of(fx_zip_basic())
+    let h = read_member(&mut z, 0)
+    let l = read_member(&mut z, 1)
+    let d = read_member(&mut z, 5)
+    let c = read_member(&mut z, 7)
+    let want = data_bin()
+    return same(&h, "hello, world\n") && same(&l, "hello.txt") && std::bytes_eq(&d, &want) && same(&c, "café\n")
+}
+
+fn test_zip_basic_dir_entry_empty() -> bool {
+    var z = zip_of(fx_zip_basic())
+    let d = read_member(&mut z, 2)
+    return len(d) == 0
+}
+
+fn test_zip_unix_extras() -> bool {
+    let z = zip_of(fx_zip_unix())
+    let e = &z.entries[0]
+    return e.mtime_utc && e.mtime == 1700000000 && e.uid == 1000 && e.gid == 1000 && z.entries[2].mtime == 1690000000
+}
+
+fn test_zip_dos_time_as_utc() -> bool {
+    let z = zip_of(fx_zip_basic())
+    return z.entries[0].mtime == shard::civil_to_unix(2023, 11, 14, 17, 13, 20) && !z.entries[0].mtime_utc
+}
+
+fn test_zip_unix_extract_all_members() -> bool {
+    var z = zip_of(fx_zip_unix())
+    for i in 0..len(z.entries) {
+        if member_code(&mut z, i) != 0 { return false }
+    }
+    return true
+}
+
+fn test_zip_store() -> bool {
+    var z = zip_of(fx_zip_store())
+    let h = read_member(&mut z, 0)
+    return len(z.entries) == 1 && same(&h, "hello, world\n") && z.entries[0].method == 0
+}
+
+fn test_zip_fz_zip64() -> bool {
+    var z = zip_of(fx_zip_fz())
+    let h = read_member(&mut z, 0)
+    return z.zip64 && z.entries[0].zip64 && z.entries[0].size == 13 && same(&h, "hello, world\n")
+}
+
+fn test_zip_encrypted_refused() -> bool {
+    var z = zip_of(fx_zip_enc())
+    var out: bytes = seq_new()
+    let r = shard::zip_read_entry(&mut z, 0, &mut out)
+    return z.entries[0].encrypted && code_of(r) == 19 && len(out) == 0
+}
+
+fn test_zip_bzip2_refused() -> bool {
+    var z = zip_of(fx_zip_bzip2())
+    var out: bytes = seq_new()
+    let r = shard::zip_read_entry(&mut z, 0, &mut out)
+    return z.entries[0].method == 12 && code_of(r) == 20 && value_of(shard::zip_read_entry(&mut z, 0, &mut out)) == 0
+}
+
+fn test_zip_pipe_descriptors() -> bool {
+    var z = zip_of(fx_zip_pipe())
+    let h = read_member(&mut z, 0)
+    let d = read_member(&mut z, 1)
+    let want = data_bin()
+    return same(&h, "hello, world\n") && std::bytes_eq(&d, &want)
+}
+
+fn test_py_zip64_local_extra() -> bool {
+    var z = zip_of(fx_py_zip64())
+    let a = read_member(&mut z, 0)
+    let s = read_member(&mut z, 1)
+    var want: bytes = seq_new()
+    for i in 0..100 {
+        std::append_str(&mut want, "zip64 ")
+    }
+    return std::bytes_eq(&a, &want) && same(&s, "plain") && z.entries[1].year == 1999 && z.entries[1].second == 58
+}
+
+fn test_sevenz_zip() -> bool {
+    var z = zip_of(fx_sevenz())
+    let d = read_member(&mut z, 1)
+    let want = data_bin()
+    return len(z.entries) == 3 && zname_is(&z, 0, "café.txt") && std::bytes_eq(&d, &want) && z.entries[1].hour == 7
+}
+
+fn test_bsdtar_zip_descriptors() -> bool {
+    var z = zip_of(fx_bsd_zip())
+    let h = read_member(&mut z, 0)
+    return z.entries[0].has_descriptor && z.entries[0].method == 8 && same(&h, "hello, world\n") && z.entries[0].mtime_utc
+}
+
+fn test_zip_find() -> bool {
+    let z = zip_of(fx_zip_basic())
+    return shard::zip_find(&z, &b("link")) == 1 && shard::zip_find(&z, &b("café.txt")) == 7 && shard::zip_find(&z, &b("x")) == -1
+}
+
+fn test_zip_data_offset() -> bool {
+    var z = zip_of(fx_zip_basic())
+    let before = z.entries[0].data_offset
+    match shard::zip_data_offset(&mut z, 0) {
+        Ok(at) => { return before == -1 && at == 39 && z.entries[0].data_offset == 39 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_zip_index_out_of_range() -> bool {
+    var z = zip_of(fx_zip_basic())
+    var out: bytes = seq_new()
+    return code_of(shard::zip_read_entry(&mut z, 8, &mut out)) == 25 && code_of(shard::zip_stream_open(&mut z, -1)) == 25 &&
+        value_of(shard::zip_data_offset(&mut z, 99)) == 99
+}
+
+fn test_zip_stream_small_chunks() -> bool {
+    var z = zip_of(fx_zip_basic())
+    z.chunk = 1
+    var s = match_stream(&mut z, 5)
+    var got: bytes = seq_new()
+    var calls = 0
+    while true {
+        match shard::zip_stream_read(&mut z, &mut s, &mut got) {
+            Ok(more) => {
+                calls = calls + 1
+                if !more { break }
+            }
+            Err(e) => { return false }
+        }
+    }
+    let want = data_bin()
+    return std::bytes_eq(&got, &want) && calls >= 278 && s.produced == 768
+}
+
+fn match_stream(z: &mut ZipReader, i: i32) -> shard::ZipStream {
+    match shard::zip_stream_open(z, i) {
+        Ok(s) => { return s }
+        Err(e) => {
+            let x = proc::exit_now(92)
+            return match_stream(z, i)
+        }
+    }
+}
+
+fn test_zip_stream_after_end() -> bool {
+    var z = zip_of(fx_zip_store())
+    var s = match_stream(&mut z, 0)
+    var got: bytes = seq_new()
+    let a = shard::zip_stream_read(&mut z, &mut s, &mut got)
+    let c = shard::zip_stream_read(&mut z, &mut s, &mut got)
+    return ok(a) && code_of(c) == 0 && !ok(c) && len(got) == 13
+}
+
+// ------------------------------------------------------------ zip writer
+
+fn test_zip_writer_round_trip() -> bool {
+    let data = small_zip()
+    var z = zip_of(data)
+    let a = read_member(&mut z, 0)
+    let s = read_member(&mut z, 1)
+    let want = text_data(3000)
+    return len(z.entries) == 2 && std::bytes_eq(&a, &want) && same(&s, "stored") && z.entries[0].method == 8 && z.entries[1].method == 0
+}
+
+fn test_zip_writer_deterministic() -> bool {
+    let one = small_zip()
+    let two = small_zip()
+    return std::bytes_eq(&one, &two)
+}
+
+fn test_zip_writer_offset_matches() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let r = shard::zip_add(&mut w, &b("a"), &b("aaaa"), &shard::zip_options(), &mut out)
+    finish_zip(&mut w, &mut out)
+    return w.offset == (len(out) as i64) && w.count == 1
+}
+
+fn test_zip_writer_empty_archive() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    finish_zip(&mut w, &mut out)
+    let z = zip_of(out)
+    return len(z.entries) == 0 && !z.zip64
+}
+
+fn test_zip_writer_empty_is_22_bytes() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    finish_zip(&mut w, &mut out)
+    return len(out) == 22 && out[0] == 'P' && out[3] == 6
+}
+
+fn test_zip_writer_stores_incompressible() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let d = pattern(1000, 3)
+    let r = shard::zip_add(&mut w, &b("rand"), &d, &shard::zip_options(), &mut out)
+    finish_zip(&mut w, &mut out)
+    var z = zip_of(out)
+    let back = read_member(&mut z, 0)
+    return z.entries[0].method == 0 && std::bytes_eq(&back, &d)
+}
+
+fn test_zip_writer_empty_file_stored() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let none: bytes = seq_new()
+    let r = shard::zip_add(&mut w, &b("empty"), &none, &shard::zip_options(), &mut out)
+    finish_zip(&mut w, &mut out)
+    var z = zip_of(out)
+    let back = read_member(&mut z, 0)
+    return z.entries[0].method == 0 && len(back) == 0 && z.entries[0].crc32 == 0
+}
+
+fn test_zip_writer_levels() -> bool {
+    let d = text_data(20000)
+    for level in 0..10 {
+        var w = shard::zip_writer_new()
+        var out: bytes = seq_new()
+        var o = shard::zip_options()
+        o.level = level
+        let r = shard::zip_add(&mut w, &b("t"), &d, &o, &mut out)
+        finish_zip(&mut w, &mut out)
+        var z = zip_of(out)
+        let back = read_member(&mut z, 0)
+        if !std::bytes_eq(&back, &d) { return false }
+    }
+    return true
+}
+
+fn test_zip_writer_dir() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let r = shard::zip_add_dir(&mut w, &b("d"), &shard::zip_options(), &mut out)
+    finish_zip(&mut w, &mut out)
+    let z = zip_of(out)
+    let e = &z.entries[0]
+    return same(&e.name, "d/") && e.is_dir && e.unix_mode == 16877 && (e.external_attrs & 16) != 0
+}
+
+fn test_zip_writer_dir_custom_mode() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    var o = shard::zip_options()
+    o.mode = 448
+    let r = shard::zip_add_dir(&mut w, &b("d/"), &o, &mut out)
+    finish_zip(&mut w, &mut out)
+    let z = zip_of(out)
+    return z.entries[0].unix_mode == 16832 && zname_is(&z, 0, "d/")
+}
+
+fn test_zip_writer_symlink() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let r = shard::zip_add_symlink(&mut w, &b("ln"), &b("target/file"), &shard::zip_options(), &mut out)
+    finish_zip(&mut w, &mut out)
+    var z = zip_of(out)
+    let t = read_member(&mut z, 0)
+    return z.entries[0].is_symlink && z.entries[0].unix_mode == 41471 && same(&t, "target/file") && z.entries[0].method == 0
+}
+
+fn test_zip_writer_mode() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    var o = shard::zip_options()
+    o.mode = 493
+    let r = shard::zip_add(&mut w, &b("x"), &b("#!"), &o, &mut out)
+    finish_zip(&mut w, &mut out)
+    let z = zip_of(out)
+    return z.entries[0].unix_mode == 33261 && (z.entries[0].made_by >> 8) == 3
+}
+
+fn test_zip_writer_utf8_flag() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let r = shard::zip_add(&mut w, &b("日本.txt"), &b(""), &shard::zip_options(), &mut out)
+    let r2 = shard::zip_add(&mut w, &b("plain"), &b(""), &shard::zip_options(), &mut out)
+    finish_zip(&mut w, &mut out)
+    let z = zip_of(out)
+    return z.entries[0].utf8 && !z.entries[1].utf8 && zname_is(&z, 0, "日本.txt")
+}
+
+fn test_zip_writer_cp437_name() -> bool {
+    // A name that is not UTF-8 is stored as given; readers decode it as CP437.
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    var n = b("x")
+    push(n, 129)
+    push(n, 225)
+    let r = shard::zip_add(&mut w, &n, &b(""), &shard::zip_options(), &mut out)
+    finish_zip(&mut w, &mut out)
+    let z = zip_of(out)
+    return !z.entries[0].utf8 && zname_is(&z, 0, "xüß") && zraw_is(&z, 0, &n)
+}
+
+fn test_cp437_table_edges() -> bool {
+    var raw: bytes = seq_new()
+    push(raw, 128)
+    push(raw, 176)
+    push(raw, 255)
+    push(raw, 'A')
+    var out: bytes = seq_new()
+    shard::cp437_to_utf8(&raw, &mut out)
+    var want = b("Ç░")
+    push(want, 194)
+    push(want, 160)
+    push(want, 'A')
+    return std::bytes_eq(&out, &want)
+}
+
+fn test_zip_writer_comments() -> bool {
+    var w = shard::zip_writer_new()
+    w.comment = b("the archive")
+    var out: bytes = seq_new()
+    var o = shard::zip_options()
+    o.comment = b("one entry")
+    let r = shard::zip_add(&mut w, &b("f"), &b("x"), &o, &mut out)
+    finish_zip(&mut w, &mut out)
+    let z = zip_of(out)
+    return same(&z.comment, "the archive") && zcomment_is(&z, 0, "one entry")
+}
+
+fn test_zip_writer_dos_time() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    var o = shard::zip_options()
+    o.year = 2024
+    o.month = 2
+    o.day = 29
+    o.hour = 23
+    o.minute = 59
+    o.second = 59
+    let r = shard::zip_add(&mut w, &b("f"), &b("x"), &o, &mut out)
+    finish_zip(&mut w, &mut out)
+    let z = zip_of(out)
+    let e = &z.entries[0]
+    return e.year == 2024 && e.month == 2 && e.day == 29 && e.hour == 23 && e.minute == 59 && e.second == 58 && !e.mtime_utc
+}
+
+fn test_zip_writer_default_time_1980() -> bool {
+    let z = zip_of(small_zip())
+    return z.entries[0].year == 1980 && z.entries[0].month == 1 && z.entries[0].day == 1 && z.entries[0].mtime == 315532800
+}
+
+fn test_zip_options_set_time() -> bool {
+    var o = shard::zip_options()
+    shard::zip_options_set_time(&mut o, 1700000000)
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let r = shard::zip_add(&mut w, &b("f"), &b("x"), &o, &mut out)
+    finish_zip(&mut w, &mut out)
+    let z = zip_of(out)
+    let e = &z.entries[0]
+    return e.mtime_utc && e.mtime == 1700000000 && e.year == 2023 && e.hour == 22 && e.second == 20
+}
+
+fn test_zip_options_set_time_clamps() -> bool {
+    var o = shard::zip_options()
+    shard::zip_options_set_time(&mut o, 0)
+    var o2 = shard::zip_options()
+    shard::zip_options_set_time(&mut o2, 5000000000)
+    return o.year == 1980 && o.month == 1 && o.has_mtime && o.mtime == 0 && o2.year == 2107 && o2.month == 12 && !o2.has_mtime
+}
+
+fn test_zip_options_negative_time_kept_in_extra() -> bool {
+    var o = shard::zip_options()
+    shard::zip_options_set_time(&mut o, -100)
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let r = shard::zip_add(&mut w, &b("f"), &b("x"), &o, &mut out)
+    finish_zip(&mut w, &mut out)
+    let z = zip_of(out)
+    return z.entries[0].mtime == -100 && z.entries[0].mtime_utc && z.entries[0].year == 1980
+}
+
+fn test_zip_writer_bad_time() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    var o = shard::zip_options()
+    o.year = 1979
+    var o2 = shard::zip_options()
+    o2.month = 13
+    var o3 = shard::zip_options()
+    o3.year = 2108
+    return value_of(shard::zip_add(&mut w, &b("f"), &b(""), &o, &mut out)) == 7 &&
+        value_of(shard::zip_add(&mut w, &b("f"), &b(""), &o2, &mut out)) == 7 &&
+        value_of(shard::zip_add(&mut w, &b("f"), &b(""), &o3, &mut out)) == 7 && len(out) == 0
+}
+
+fn test_zip_writer_bad_method_and_mode() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    var o = shard::zip_options()
+    o.method = 12
+    var o2 = shard::zip_options()
+    o2.mode = 70000
+    return value_of(shard::zip_add(&mut w, &b("f"), &b(""), &o, &mut out)) == 7 &&
+        value_of(shard::zip_add(&mut w, &b("f"), &b(""), &o2, &mut out)) == 7
+}
+
+fn test_zip_writer_bad_names() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let none: bytes = seq_new()
+    var nul = b("a")
+    push(nul, 0)
+    let long = filled(65536, 'n')
+    return value_of(shard::zip_add(&mut w, &none, &b(""), &shard::zip_options(), &mut out)) == 6 &&
+        value_of(shard::zip_add(&mut w, &nul, &b(""), &shard::zip_options(), &mut out)) == 6 &&
+        code_of(shard::zip_add(&mut w, &long, &b(""), &shard::zip_options(), &mut out)) == 3
+}
+
+fn test_zip_writer_comment_too_long() -> bool {
+    var w = shard::zip_writer_new()
+    w.comment = filled(65536, 'c')
+    var out: bytes = seq_new()
+    return code_of(shard::zip_finish(&mut w, &mut out)) == 3
+}
+
+fn test_zip_writer_name_65535_ok() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let long = filled(65535, 'n')
+    let r = shard::zip_add(&mut w, &long, &b("x"), &shard::zip_options(), &mut out)
+    finish_zip(&mut w, &mut out)
+    let z = zip_of(out)
+    return ok(r) && len(z.entries) == 1 && zraw_is(&z, 0, &long)
+}
+
+fn test_zip_writer_misuse() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let a = shard::zip_begin(&mut w, &b("s"), &shard::zip_options(), &mut out)
+    let twice = value_of(shard::zip_begin(&mut w, &b("t"), &shard::zip_options(), &mut out))
+    let add = value_of(shard::zip_add(&mut w, &b("t"), &b(""), &shard::zip_options(), &mut out))
+    let fin = value_of(shard::zip_finish(&mut w, &mut out))
+    let e = shard::zip_end(&mut w, &mut out)
+    let end2 = value_of(shard::zip_end(&mut w, &mut out))
+    let wr = value_of(shard::zip_write(&mut w, &b("x"), &mut out))
+    finish_zip(&mut w, &mut out)
+    let after = value_of(shard::zip_add(&mut w, &b("t"), &b(""), &shard::zip_options(), &mut out))
+    return twice == 1 && add == 1 && fin == 1 && end2 == 2 && wr == 2 && after == 5 && value_of(shard::zip_finish(&mut w, &mut out)) == 5
+}
+
+fn test_zip_writer_streamed_deflate() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let d = text_data(100000)
+    let a = shard::zip_begin(&mut w, &b("s.txt"), &shard::zip_options(), &mut out)
+    var p = 0
+    while p < len(d) {
+        var q = p + 4099
+        if q > len(d) { q = len(d) }
+        let x = shard::zip_write(&mut w, d[p:q], &mut out)
+        p = q
+    }
+    let e = shard::zip_end(&mut w, &mut out)
+    finish_zip(&mut w, &mut out)
+    var z = zip_of(out)
+    let back = read_member(&mut z, 0)
+    return z.entries[0].has_descriptor && z.entries[0].method == 8 && std::bytes_eq(&back, &d) && z.entries[0].compressed_size < 50000
+}
+
+fn test_zip_writer_streamed_stored() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    var o = shard::zip_options()
+    o.method = 0
+    let a = shard::zip_begin(&mut w, &b("s"), &o, &mut out)
+    let x = shard::zip_write(&mut w, &b("abc"), &mut out)
+    let y = shard::zip_write(&mut w, &b("def"), &mut out)
+    let e = shard::zip_end(&mut w, &mut out)
+    finish_zip(&mut w, &mut out)
+    var z = zip_of(out)
+    let back = read_member(&mut z, 0)
+    return same(&back, "abcdef") && z.entries[0].method == 0 && z.entries[0].has_descriptor
+}
+
+fn test_zip_writer_streamed_empty() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let a = shard::zip_begin(&mut w, &b("e"), &shard::zip_options(), &mut out)
+    let e = shard::zip_end(&mut w, &mut out)
+    finish_zip(&mut w, &mut out)
+    var z = zip_of(out)
+    let back = read_member(&mut z, 0)
+    return len(back) == 0 && z.entries[0].size == 0
+}
+
+fn test_zip_writer_streamed_limit_without_zip64() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    var o = shard::zip_options()
+    o.method = 0
+    let a = shard::zip_begin(&mut w, &b("s"), &o, &mut out)
+    w.cur_usize = 3999999999
+    let before = len(out)
+    let r = shard::zip_write(&mut w, &b("ab"), &mut out)
+    let r2 = shard::zip_write(&mut w, &b("a"), &mut out)
+    return value_of(r) == 8 && ok(r2) && len(out) == before + 1
+}
+
+fn test_zip_writer_force_zip64() -> bool {
+    var w = shard::zip_writer_new()
+    w.force_zip64 = true
+    var out: bytes = seq_new()
+    let r = shard::zip_add(&mut w, &b("a"), &b("hello"), &shard::zip_options(), &mut out)
+    let s = shard::zip_begin(&mut w, &b("b"), &shard::zip_options(), &mut out)
+    let x = shard::zip_write(&mut w, &b("streamed"), &mut out)
+    let e = shard::zip_end(&mut w, &mut out)
+    finish_zip(&mut w, &mut out)
+    var z = zip_of(out)
+    let a = read_member(&mut z, 0)
+    let c = read_member(&mut z, 1)
+    return z.zip64 && z.entries[0].zip64 && z.entries[1].zip64 && same(&a, "hello") && same(&c, "streamed") &&
+        z.entries[0].version_needed == 45
+}
+
+fn test_zip_writer_member_zip64_option() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    var o = shard::zip_options()
+    o.zip64 = true
+    let s = shard::zip_begin(&mut w, &b("b"), &o, &mut out)
+    let x = shard::zip_write(&mut w, &b("data"), &mut out)
+    let e = shard::zip_end(&mut w, &mut out)
+    finish_zip(&mut w, &mut out)
+    var z = zip_of(out)
+    let c = read_member(&mut z, 0)
+    return !z.zip64 && z.entries[0].zip64 && same(&c, "data")
+}
+
+fn test_zip_writer_many_entries_zip64_end() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    var o = shard::zip_options()
+    o.method = 0
+    let none: bytes = seq_new()
+    for i in 0..65536 {
+        var n: bytes = seq_new()
+        std::append_i64_decimal(&mut n, i as i64)
+        let r = shard::zip_add(&mut w, &n, &none, &o, &mut out)
+    }
+    finish_zip(&mut w, &mut out)
+    let z = zip_of(out)
+    return z.zip64 && len(z.entries) == 65536 && zname_is(&z, 65535, "65535")
+}
+
+fn test_zip_writer_65534_entries_classic() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    var o = shard::zip_options()
+    o.method = 0
+    let none: bytes = seq_new()
+    for i in 0..65534 {
+        var n: bytes = seq_new()
+        std::append_i64_decimal(&mut n, i as i64)
+        let r = shard::zip_add(&mut w, &n, &none, &o, &mut out)
+    }
+    finish_zip(&mut w, &mut out)
+    let z = zip_of(out)
+    return !z.zip64 && len(z.entries) == 65534
+}
+
+fn test_zip_writer_out_emptied() -> bool {
+    var w = shard::zip_writer_new()
+    var all: bytes = seq_new()
+    var out: bytes = seq_new()
+    let a = shard::zip_begin(&mut w, &b("s"), &shard::zip_options(), &mut out)
+    std::append_bytes(&mut all, &out)
+    out = seq_new()
+    let d = text_data(5000)
+    let x = shard::zip_write(&mut w, &d, &mut out)
+    std::append_bytes(&mut all, &out)
+    out = seq_new()
+    let e = shard::zip_end(&mut w, &mut out)
+    let r = shard::zip_add(&mut w, &b("t"), &b("tail"), &shard::zip_options(), &mut out)
+    finish_zip(&mut w, &mut out)
+    std::append_bytes(&mut all, &out)
+    let total = len(all) as i64
+    var z = zip_of(all)
+    let back = read_member(&mut z, 0)
+    let t = read_member(&mut z, 1)
+    return std::bytes_eq(&back, &d) && same(&t, "tail") && w.offset == total
+}
+
+// ----------------------------------------------------- zip: defences
+
+fn open_code(data: bytes) -> i32 {
+    return code_of(shard::zip_open_bytes(data, &shard::zip_limits()))
+}
+
+fn open_value(data: bytes) -> i64 {
+    return value_of(shard::zip_open_bytes(data, &shard::zip_limits()))
+}
+
+fn test_zip_too_short() -> bool {
+    let d = filled(21, 0)
+    return open_code(d) == 10 && open_value(filled(21, 0)) == 21
+}
+
+fn test_zip_no_end_record() -> bool {
+    let d = filled(1000, 'x')
+    return open_code(d) == 10
+}
+
+fn test_zip_not_a_zip_tar() -> bool {
+    return open_code(fx_gnu_gnu()) == 10
+}
+
+fn test_zip_trailing_garbage_tolerated() -> bool {
+    var d = small_zip()
+    std::append_str(&mut d, "trailing bytes after the archive")
+    var z = zip_of(d)
+    let s = read_member(&mut z, 1)
+    return same(&s, "stored")
+}
+
+fn test_zip_prefix_stub() -> bool {
+    var d = b("#!/bin/sh\necho self-extractor stub\nexit 0\n")
+    let n = len(d) as i64
+    let z0 = small_zip()
+    std::append_bytes(&mut d, &z0)
+    var z = zip_of(d)
+    let a = read_member(&mut z, 0)
+    let want = text_data(3000)
+    return z.prefix == n && std::bytes_eq(&a, &want) && z.entries[0].header_offset == n
+}
+
+fn test_zip64_prefix_stub() -> bool {
+    var w = shard::zip_writer_new()
+    w.force_zip64 = true
+    var out: bytes = seq_new()
+    let r = shard::zip_add(&mut w, &b("a"), &b("zip64 with stub"), &shard::zip_options(), &mut out)
+    finish_zip(&mut w, &mut out)
+    var d = filled(1000, 'S')
+    std::append_bytes(&mut d, &out)
+    var z = zip_of(d)
+    let a = read_member(&mut z, 0)
+    return z.zip64 && z.prefix == 1000 && same(&a, "zip64 with stub")
+}
+
+fn test_zip_comment_with_fake_end() -> bool {
+    // An archive comment that contains a well-formed end record of its own.
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let r = shard::zip_add(&mut w, &b("real"), &b("x"), &shard::zip_options(), &mut out)
+    var fake = b("PK")
+    push(fake, 5)
+    push(fake, 6)
+    var z18 = filled(18, 0)
+    // Five entries in a central directory of 0 bytes: not a plausible record.
+    z18[4] = 5
+    z18[6] = 5
+    std::append_bytes(&mut fake, &z18)
+    w.comment = fake
+    finish_zip(&mut w, &mut out)
+    let z = zip_of(out)
+    return len(z.entries) == 1 && zname_is(&z, 0, "real") && len(z.comment) == 22
+}
+
+fn test_zip_ambiguous_end() -> bool {
+    // Two end records that both reach exactly to the end of the file.
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    finish_zip(&mut w, &mut out)
+    // `out` is an empty archive: an end record with no comment. Make its
+    // comment another empty end record, which also ends at the end.
+    set16(&mut out, 20, 22)
+    let inner = b("PK\x05\x06")
+    std::append_bytes(&mut out, &inner)
+    let z18 = filled(18, 0)
+    std::append_bytes(&mut out, &z18)
+    return open_code(out) == 11
+}
+
+fn test_zip_multi_disk() -> bool {
+    var d = small_zip()
+    let e = eocd_at(&d)
+    set16(&mut d, e + 4, 1)
+    return open_code(d) == 13
+}
+
+fn test_zip_entry_on_other_disk() -> bool {
+    var d = small_zip()
+    let c = central_at(&d)
+    set16(&mut d, c + 34, 2)
+    return open_code(d) == 13
+}
+
+fn test_zip_bad_central_signature() -> bool {
+    var d = small_zip()
+    let c = central_at(&d)
+    d[c + 2] = 9
+    return open_code(d) == 14
+}
+
+fn test_zip_central_count_too_big() -> bool {
+    var d = small_zip()
+    let e = eocd_at(&d)
+    set16(&mut d, e + 8, 3)
+    set16(&mut d, e + 10, 3)
+    let c = open_code(d)
+    return c == 14 || c == 12
+}
+
+fn test_zip_central_count_too_small() -> bool {
+    var d = small_zip()
+    let e = eocd_at(&d)
+    set16(&mut d, e + 8, 1)
+    set16(&mut d, e + 10, 1)
+    return open_code(d) == 14
+}
+
+fn test_zip_central_name_overrun() -> bool {
+    var d = small_zip()
+    let c = central_at(&d)
+    set16(&mut d, c + 28, 60000)
+    return open_code(d) == 14
+}
+
+fn test_zip_central_offset_past_end() -> bool {
+    var d = small_zip()
+    let e = eocd_at(&d)
+    set32(&mut d, e + 16, 999999)
+    let c = open_code(d)
+    return c == 12 || c == 10
+}
+
+fn test_zip_entries_limit() -> bool {
+    var lim = shard::zip_limits()
+    lim.max_entries = 1
+    let r = shard::zip_open_bytes(small_zip(), &lim)
+    return code_of(r) == 3 && value_of(shard::zip_open_bytes(small_zip(), &lim)) == 3
+}
+
+fn test_zip_entry_size_limit() -> bool {
+    var lim = shard::zip_limits()
+    lim.max_entry_size = 2999
+    var lim2 = shard::zip_limits()
+    lim2.max_entry_size = 3000
+    return value_of(shard::zip_open_bytes(small_zip(), &lim)) == 5 && code_of(shard::zip_open_bytes(small_zip(), &lim2)) == 0
+}
+
+fn test_zip_total_size_limit() -> bool {
+    var lim = shard::zip_limits()
+    lim.max_total_size = 3005
+    var lim2 = shard::zip_limits()
+    lim2.max_total_size = 3006
+    return value_of(shard::zip_open_bytes(small_zip(), &lim)) == 4 && code_of(shard::zip_open_bytes(small_zip(), &lim2)) == 0
+}
+
+fn test_zip_central_size_limit() -> bool {
+    var lim = shard::zip_limits()
+    lim.max_central_size = 10
+    return value_of(shard::zip_open_bytes(small_zip(), &lim)) == 6
+}
+
+fn test_zip_ratio_limit() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let zs = filled(100000, 0)
+    let r = shard::zip_add(&mut w, &b("zeros"), &zs, &shard::zip_options(), &mut out)
+    finish_zip(&mut w, &mut out)
+    var lim = shard::zip_limits()
+    lim.max_ratio = 100
+    var lim2 = shard::zip_limits()
+    lim2.max_ratio = 1100
+    let copy = std::clone_bytes(&out)
+    return code_of(shard::zip_open_bytes(out, &lim)) == 18 && code_of(shard::zip_open_bytes(copy, &lim2)) == 0
+}
+
+fn test_zip_ratio_zero_compressed() -> bool {
+    // A member that claims data but has no compressed bytes at all.
+    var d = small_zip()
+    let c = central_at(&d)
+    set32(&mut d, c + 20, 0)
+    var lim = shard::zip_limits()
+    lim.max_ratio = 1000
+    return code_of(shard::zip_open_bytes(d, &lim)) == 18
+}
+
+fn test_zip_overlap_bomb() -> bool {
+    // Two central entries pointing at the same local header: the classic
+    // overlapping-file zip bomb.
+    var d = small_zip()
+    let c = central_at(&d)
+    let second = c + 46 + 5
+    set32(&mut d, second + 42, 0)
+    var lim = shard::zip_limits()
+    lim.allow_overlap = true
+    let copy = std::clone_bytes(&d)
+    return open_code(d) == 17 && code_of(shard::zip_open_bytes(copy, &lim)) == 0
+}
+
+fn test_zip_compressed_size_into_next() -> bool {
+    var d = small_zip()
+    let c = central_at(&d)
+    let cs = le32_at(&d, c + 20)
+    set32(&mut d, c + 20, cs + 10)
+    let copy = std::clone_bytes(&d)
+    return open_code(d) == 17 && open_value(copy) == 0
+}
+
+fn test_zip_local_bad_signature() -> bool {
+    var d = small_zip()
+    d[2] = 7
+    var z = zip_of(d)
+    return member_code(&mut z, 0) == 15 && member_code(&mut z, 1) == 0
+}
+
+fn test_zip_local_name_mismatch() -> bool {
+    var d = small_zip()
+    d[30] = 'z'
+    var z = zip_of(d)
+    return member_code(&mut z, 0) == 16
+}
+
+fn test_zip_local_method_mismatch() -> bool {
+    var d = small_zip()
+    set16(&mut d, 8, 0)
+    var z = zip_of(d)
+    return member_code(&mut z, 0) == 16
+}
+
+fn test_zip_local_crc_mismatch() -> bool {
+    var d = small_zip()
+    d[14] = d[14] ^ 1
+    var z = zip_of(d)
+    return member_code(&mut z, 0) == 16
+}
+
+fn test_zip_local_extra_overrun() -> bool {
+    var d = small_zip()
+    set16(&mut d, 28, 65000)
+    var z = zip_of(d)
+    let c = member_code(&mut z, 0)
+    return c == 17 || c == 15
+}
+
+fn test_zip_crc_corrupt_data() -> bool {
+    // Flip a byte of the stored member's data; the central and local CRC agree, the data does not.
+    var d = small_zip()
+    var z0 = zip_of(std::clone_bytes(&d))
+    let at = match_offset(&mut z0, 1)
+    d[at as i32] = 'S'
+    var z = zip_of(d)
+    var out = b("keep")
+    let r = shard::zip_read_entry(&mut z, 1, &mut out)
+    return code_of(r) == 22 && same(&out, "keep")
+}
+
+fn match_offset(z: &mut ZipReader, i: i32) -> i64 {
+    match shard::zip_data_offset(z, i) {
+        Ok(v) => { return v }
+        Err(e) => { return 0 }
+    }
+}
+
+fn test_zip_deflate_corrupt() -> bool {
+    var d = small_zip()
+    var z0 = zip_of(std::clone_bytes(&d))
+    let at = match_offset(&mut z0, 0)
+    d[at as i32] = 255
+    d[(at as i32) + 1] = 255
+    var z = zip_of(d)
+    let c = member_code(&mut z, 0)
+    return c == 21 || c == 22 || c == 23
+}
+
+fn test_zip_size_mismatch_deflate() -> bool {
+    // The central directory claims fewer bytes than the stream inflates to.
+    var d = small_zip()
+    let c = central_at(&d)
+    set32(&mut d, c + 24, 2999)
+    set32(&mut d, 22, 2999)
+    var z = zip_of(d)
+    return member_code(&mut z, 0) == 23
+}
+
+fn test_zip_size_mismatch_stored() -> bool {
+    var d = small_zip()
+    let c = central_at(&d)
+    let second = c + 46 + 5
+    set32(&mut d, second + 24, 7)
+    var z = zip_of(d)
+    return member_code(&mut z, 1) == 23
+}
+
+fn test_zip_trailing_compressed_bytes() -> bool {
+    // A deflate stream that ends before the declared compressed size.
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    var o = shard::zip_options()
+    let t = text_data(3000)
+    let r = shard::zip_add(&mut w, &b("a"), &t, &o, &mut out)
+    // Grow the compressed size by one in both headers and insert a byte.
+    let cs = le32_at(&out, 18)
+    var d: bytes = seq_new()
+    std::append_byte_slice(&mut d, out[0:len(out)])
+    set32(&mut d, 18, cs + 1)
+    push(d, 0)
+    var w2 = shard::zip_writer_new()
+    // Rebuild the central directory by hand: simplest is to reuse the writer's.
+    finish_zip(&mut w, &mut out)
+    let c = central_at(&out)
+    std::append_byte_slice(&mut d, out[c:len(out)])
+    let c2 = central_at(&d)
+    set32(&mut d, c2 + 20, cs + 1)
+    let e = eocd_at(&d)
+    let old = le32_at(&d, e + 16)
+    set32(&mut d, e + 16, old + 1)
+    var z = zip_of(d)
+    return member_code(&mut z, 0) == 21
+}
+
+fn test_zip_descriptor_mismatch() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let a = shard::zip_begin(&mut w, &b("s"), &shard::zip_options(), &mut out)
+    let x = shard::zip_write(&mut w, &b("streamed data"), &mut out)
+    let e = shard::zip_end(&mut w, &mut out)
+    finish_zip(&mut w, &mut out)
+    let c = central_at(&out)
+    // The descriptor's CRC is the 4 bytes after its signature, 16 bytes before the central directory.
+    out[c - 12] = out[c - 12] ^ 1
+    var z = zip_of(out)
+    return member_code(&mut z, 0) == 24
+}
+
+fn test_zip_descriptor_without_signature() -> bool {
+    // Remove the optional descriptor signature: the reader accepts both layouts.
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let a = shard::zip_begin(&mut w, &b("s"), &shard::zip_options(), &mut out)
+    let x = shard::zip_write(&mut w, &b("streamed data"), &mut out)
+    let e = shard::zip_end(&mut w, &mut out)
+    finish_zip(&mut w, &mut out)
+    let c = central_at(&out)
+    var d: bytes = seq_new()
+    std::append_byte_slice(&mut d, out[0:c - 16])
+    std::append_byte_slice(&mut d, out[c - 12:len(out)])
+    let c2 = central_at(&d)
+    let e2 = eocd_at(&d)
+    set32(&mut d, e2 + 16, c2 as i64)
+    var z = zip_of(d)
+    let back = read_member(&mut z, 0)
+    return same(&back, "streamed data")
+}
+
+fn test_zip_unicode_path_extra() -> bool {
+    // A CP437-looking name with an Info-ZIP Unicode Path field (0x7075).
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    var raw = b("x")
+    push(raw, 130)
+    let r = shard::zip_add(&mut w, &raw, &b("u"), &shard::zip_options(), &mut out)
+    finish_zip(&mut w, &mut out)
+    let c = central_at(&out)
+    let crc = tuff::crc32(&raw)
+    var extra: bytes = seq_new()
+    set16_push(&mut extra, 28789)
+    let real = b("xé")
+    set16_push(&mut extra, 5 + len(real))
+    push(extra, 1)
+    set32_push(&mut extra, crc)
+    std::append_bytes(&mut extra, &real)
+    // Rebuild: central header with the extra field inserted after the name.
+    var d: bytes = seq_new()
+    std::append_byte_slice(&mut d, out[0:c])
+    var cent: bytes = seq_new()
+    std::append_byte_slice(&mut cent, out[c:c + 46 + 2])
+    set16(&mut cent, 30, len(extra))
+    std::append_bytes(&mut cent, &extra)
+    let e = eocd_at(&out)
+    std::append_byte_slice(&mut cent, out[c + 48:e])
+    std::append_bytes(&mut d, &cent)
+    var end: bytes = seq_new()
+    std::append_byte_slice(&mut end, out[e:len(out)])
+    set32(&mut end, 12, len(cent) as i64)
+    std::append_bytes(&mut d, &end)
+    let z = zip_of(d)
+    return zname_is(&z, 0, "xé") && zraw_is(&z, 0, &raw)
+}
+
+fn set16_push(d: &mut bytes, v: i32) {
+    push(d, (v & 255) as u8)
+    push(d, ((v >> 8) & 255) as u8)
+}
+
+fn set32_push(d: &mut bytes, v: i64) {
+    set16_push(d, (v & 65535) as i32)
+    set16_push(d, ((v >> 16) & 65535) as i32)
+}
+
+fn test_zip_truncation_sweep() -> bool {
+    let d = small_zip()
+    var errors = 0
+    for i in 0..len(d) {
+        var t: bytes = seq_new()
+        std::append_byte_slice(&mut t, d[0:i])
+        let c = zip_try_all(t)
+        if c == 0 { return false }
+        errors = errors + 1
+    }
+    return errors == len(d)
+}
+
+fn test_zip_mutation_sweep() -> bool {
+    let d = small_zip()
+    var failures = 0
+    for i in 0..len(d) {
+        let vals: [u8; 3] = [0, 255, 85]
+        for v in vals {
+            var m = std::clone_bytes(&d)
+            if m[i] != v {
+                m[i] = v
+                if zip_try_all(m) != 0 { failures = failures + 1 }
+            }
+        }
+    }
+    return failures > 100
+}
+
+fn test_zip_mutation_sweep_fixtures() -> bool {
+    let d = fx_zip_unix()
+    for i in 0..len(d) {
+        var m = std::clone_bytes(&d)
+        m[i] = m[i] ^ 170
+        let c = zip_try_all(m)
+    }
+    let d2 = fx_py_zip64()
+    for i in 0..len(d2) {
+        var m = std::clone_bytes(&d2)
+        m[i] = m[i] ^ 255
+        let c = zip_try_all(m)
+    }
+    return true
+}
+
+fn test_zip64_truncation_and_mutation() -> bool {
+    var w = shard::zip_writer_new()
+    w.force_zip64 = true
+    var out: bytes = seq_new()
+    let r = shard::zip_add(&mut w, &b("a"), &b("hello hello hello"), &shard::zip_options(), &mut out)
+    let s = shard::zip_begin(&mut w, &b("b"), &shard::zip_options(), &mut out)
+    let x = shard::zip_write(&mut w, &b("streamed"), &mut out)
+    let e = shard::zip_end(&mut w, &mut out)
+    finish_zip(&mut w, &mut out)
+    for i in 0..len(out) {
+        var t: bytes = seq_new()
+        std::append_byte_slice(&mut t, out[0:i])
+        if zip_try_all(t) == 0 { return false }
+        var m = std::clone_bytes(&out)
+        m[i] = m[i] ^ 255
+        let c = zip_try_all(m)
+    }
+    return zip_try_all(out) == 0
+}
+
+// ------------------------------------------------- sources and files
+
+fn test_source_read_at_bounds() -> bool {
+    var s = shard::source_from_bytes(b("0123456789"))
+    var out: bytes = seq_new()
+    let a = shard::source_read_at(&mut s, 3, 4, &mut out)
+    let c = shard::source_read_at(&mut s, 8, 3, &mut out)
+    let d = shard::source_read_at(&mut s, -1, 1, &mut out)
+    let e = shard::source_read_at(&mut s, 10, 0, &mut out)
+    return ok(a) && same(&out, "3456") && code_of(c) == 1 && code_of(d) == 1 && ok(e) && s.size == 10
+}
+
+fn test_write_file_and_source_open() -> bool {
+    let p = tmp_path("src.zip")
+    let d = small_zip()
+    let w = shard::write_file(&p, &d, false)
+    var good = ok(w)
+    match shard::zip_open_path(&p, &shard::zip_limits()) {
+        Ok(reader) => {
+            var z = reader
+            z.chunk = 100
+            let a = read_member(&mut z, 0)
+            let want = text_data(3000)
+            good = good && std::bytes_eq(&a, &want) && z.source.fd >= 0
+            shard::zip_close(z)
+        }
+        Err(e) => { good = false }
+    }
+    remove(&p)
+    return good
+}
+
+fn test_write_file_exclusive() -> bool {
+    let p = tmp_path("excl")
+    let a = shard::write_file(&p, &b("one"), false)
+    let c = shard::write_file(&p, &b("two"), false)
+    let first = read_back(&p)
+    let d = shard::write_file(&p, &b("three"), true)
+    let second = read_back(&p)
+    remove(&p)
+    return ok(a) && code_of(c) == 2 && value_of(c) == 17 && ok(d) && same(&first, "one") && same(&second, "three")
+}
+
+fn test_zip_open_path_missing() -> bool {
+    let p = tmp_path("does-not-exist.zip")
+    let r = shard::zip_open_path(&p, &shard::zip_limits())
+    return code_of(r) == 2 && value_of(shard::zip_open_path(&p, &shard::zip_limits())) == 2
+}
+
+fn test_zip_open_path_directory() -> bool {
+    let r = shard::zip_open_path(&b("/tmp"), &shard::zip_limits())
+    return code_of(r) == 2 && value_of(shard::zip_open_path(&b("/tmp"), &shard::zip_limits())) == 21
+}
+
+fn test_source_from_fd() -> bool {
+    let p = tmp_path("fd.zip")
+    let d = small_zip()
+    let w = shard::write_file(&p, &d, false)
+    var good = false
+    match fs::open_regular_file_bytes(&p) {
+        Ok(f) => {
+            let fd = fs::into_fd(f)
+            match shard::source_from_fd(fd) {
+                Ok(src) => {
+                    match shard::zip_open(src, &shard::zip_limits()) {
+                        Ok(reader) => {
+                            var z = reader
+                            let s = read_member(&mut z, 1)
+                            good = same(&s, "stored") && !z.source.owns_fd
+                            shard::zip_close(z)
+                        }
+                        Err(e) => { }
+                    }
+                }
+                Err(e) => { }
+            }
+            // The caller still owns the descriptor.
+            good = good && fs::close_fd(fd) == 0
+        }
+        Err(e) => { }
+    }
+    remove(&p)
+    return good
+}
+
+fn test_source_from_pipe_refused() -> bool {
+    // Standard input of a test is not seekable in general; a closed descriptor is not either.
+    return code_of(shard::source_from_fd(987)) == 2
+}
+
+fn test_zip_extract_to_path() -> bool {
+    let p = tmp_path("one.txt")
+    var z = zip_of(small_zip())
+    let r = shard::zip_extract_to_path(&mut z, 0, &p, false)
+    let back = read_back(&p)
+    let again = shard::zip_extract_to_path(&mut z, 0, &p, false)
+    remove(&p)
+    let want = text_data(3000)
+    var n: i64 = 0
+    match r {
+        Ok(v) => { n = v }
+        Err(e) => { return false }
+    }
+    return n == 3000 && std::bytes_eq(&back, &want) && value_of(again) == 17
+}
+
+fn test_zip_extract_to_path_bad_member_no_file_written() -> bool {
+    let p = tmp_path("enc.txt")
+    var z = zip_of(fx_zip_enc())
+    let r = shard::zip_extract_to_path(&mut z, 0, &p, false)
+    let back = read_back(&p)
+    return code_of(r) == 19 && same(&back, "<missing>")
+}
+
+// --------------------------------------------------------------- extraction
+
+fn extract_tar_named(prefix: &bytes) -> bytes {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    var n1 = std::clone_bytes(prefix)
+    std::append_str(&mut n1, "-a.txt")
+    var n2 = b("./")
+    std::append_bytes(&mut n2, prefix)
+    std::append_str(&mut n2, "-b.txt")
+    let r1 = shard::tar_add_file(&mut w, &n1, &b("alpha"), &mut out)
+    let r2 = shard::tar_add_dir(&mut w, &b("."), &mut out)
+    let r3 = shard::tar_add_symlink(&mut w, &b("ln"), &b("/etc/passwd"), &mut out)
+    let big = text_data(70000)
+    let r4 = shard::tar_add_file(&mut w, &n2, &big, &mut out)
+    let f = shard::tar_finish(&mut w, &mut out)
+    return out
+}
+
+fn test_tar_extract_buffer() -> bool {
+    let pre = tmp_name("tx")
+    let arc = extract_tar_named(&pre)
+    let r = shard::tar_extract(&arc, &b("/tmp"), false, &shard::tar_limits())
+    var pa = b("/tmp/")
+    std::append_bytes(&mut pa, &pre)
+    std::append_str(&mut pa, "-a.txt")
+    var pb = b("/tmp/")
+    std::append_bytes(&mut pb, &pre)
+    std::append_str(&mut pb, "-b.txt")
+    let a = read_back(&pa)
+    let bb = read_back(&pb)
+    remove(&pa)
+    remove(&pb)
+    let want = text_data(70000)
+    match r {
+        Ok(rep) => { return rep.files == 2 && rep.skipped == 2 && rep.bytes == 70005 && same(&a, "alpha") && std::bytes_eq(&bb, &want) }
+        Err(e) => { return false }
+    }
+}
+
+fn test_tar_extract_refuses_before_writing() -> bool {
+    let pre = tmp_name("slip")
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    var n1 = std::clone_bytes(&pre)
+    std::append_str(&mut n1, "-first")
+    let r1 = shard::tar_add_file(&mut w, &n1, &b("x"), &mut out)
+    let r2 = shard::tar_add_file(&mut w, &b("../escape"), &b("x"), &mut out)
+    let f = shard::tar_finish(&mut w, &mut out)
+    let r = shard::tar_extract(&out, &b("/tmp"), false, &shard::tar_limits())
+    var p1 = b("/tmp/")
+    std::append_bytes(&mut p1, &n1)
+    let first = read_back(&p1)
+    return code_of(r) == 26 && value_of(shard::tar_extract(&out, &b("/tmp"), false, &shard::tar_limits())) == 1 && same(&first, "<missing>")
+}
+
+fn test_tar_extract_refuses_absolute() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let r1 = shard::tar_add_file(&mut w, &b("/tmp/shard-abs"), &b("x"), &mut out)
+    let f = shard::tar_finish(&mut w, &mut out)
+    let r = shard::tar_extract(&out, &b("/tmp"), false, &shard::tar_limits())
+    return code_of(r) == 26 && value_of(shard::tar_extract(&out, &b("/tmp"), false, &shard::tar_limits())) == 0
+}
+
+fn test_tar_extractor_streaming() -> bool {
+    let pre = tmp_name("stream")
+    let arc = extract_tar_named(&pre)
+    var x = shard::tar_extractor_new(&b("/tmp/"), false, &shard::tar_limits())
+    var at = 0
+    var good = true
+    while at < len(arc) {
+        var e = at + 777
+        if e > len(arc) { e = len(arc) }
+        match shard::tar_extract_chunk(&mut x, arc[at:e]) {
+            Ok(done) => { }
+            Err(err) => { good = false }
+        }
+        at = e
+    }
+    var files: i64 = 0
+    match shard::tar_extract_finish(&mut x) {
+        Ok(rep) => { files = rep.files }
+        Err(err) => { good = false }
+    }
+    var pb = b("/tmp/")
+    std::append_bytes(&mut pb, &pre)
+    std::append_str(&mut pb, "-b.txt")
+    let bb = read_back(&pb)
+    var pa = b("/tmp/")
+    std::append_bytes(&mut pa, &pre)
+    std::append_str(&mut pa, "-a.txt")
+    remove(&pa)
+    remove(&pb)
+    let want = text_data(70000)
+    return good && files == 2 && std::bytes_eq(&bb, &want)
+}
+
+fn test_tar_extractor_refuses_mid_stream() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let r2 = shard::tar_add_file(&mut w, &b("a/../../x"), &b("x"), &mut out)
+    let f = shard::tar_finish(&mut w, &mut out)
+    var x = shard::tar_extractor_new(&b("/tmp"), false, &shard::tar_limits())
+    return code_of(shard::tar_extract_chunk(&mut x, &out)) == 26
+}
+
+fn test_tar_extract_existing_file_refused() -> bool {
+    let pre = tmp_name("exists")
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let r1 = shard::tar_add_file(&mut w, &pre, &b("new"), &mut out)
+    let f = shard::tar_finish(&mut w, &mut out)
+    var p = b("/tmp/")
+    std::append_bytes(&mut p, &pre)
+    let pre_w = shard::write_file(&p, &b("old"), false)
+    let r = shard::tar_extract(&out, &b("/tmp"), false, &shard::tar_limits())
+    let kept = read_back(&p)
+    let r2 = shard::tar_extract(&out, &b("/tmp"), true, &shard::tar_limits())
+    let replaced = read_back(&p)
+    remove(&p)
+    return value_of(r) == 17 && same(&kept, "old") && ok_report(r2) && same(&replaced, "new")
+}
+
+fn ok_report(r: Result<shard::ExtractReport, Error>) -> bool {
+    match r {
+        Ok(v) => { return true }
+        Err(e) => { return false }
+    }
+}
+
+fn test_tar_extract_missing_directory() -> bool {
+    var w = shard::tar_writer_new()
+    var out: bytes = seq_new()
+    let r1 = shard::tar_add_file(&mut w, &b("no-such-dir-shard/x"), &b("x"), &mut out)
+    let f = shard::tar_finish(&mut w, &mut out)
+    let r = shard::tar_extract(&out, &b("/tmp"), false, &shard::tar_limits())
+    return code_of(r) == 2 && value_of(shard::tar_extract(&out, &b("/tmp"), false, &shard::tar_limits())) == 2
+}
+
+fn test_tar_extract_truncated_archive() -> bool {
+    let pre = tmp_name("trunc")
+    let arc = extract_tar_named(&pre)
+    let r = shard::tar_extract(arc[0:1500], &b("/tmp"), false, &shard::tar_limits())
+    return code_of(r) == 1
+}
+
+fn test_zip_extract_all() -> bool {
+    let pre = tmp_name("zx")
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    var n1 = std::clone_bytes(&pre)
+    std::append_str(&mut n1, "-1")
+    var n2 = std::clone_bytes(&pre)
+    std::append_str(&mut n2, "-2")
+    let d2 = text_data(40000)
+    let r0 = shard::zip_add_dir(&mut w, &b("somedir"), &shard::zip_options(), &mut out)
+    let r1 = shard::zip_add(&mut w, &n1, &b("one"), &shard::zip_options(), &mut out)
+    let r2 = shard::zip_add(&mut w, &n2, &d2, &shard::zip_options(), &mut out)
+    let r3 = shard::zip_add_symlink(&mut w, &b("ln"), &b("/etc"), &shard::zip_options(), &mut out)
+    finish_zip(&mut w, &mut out)
+    var z = zip_of(out)
+    let r = shard::zip_extract_all(&mut z, &b("/tmp"), false)
+    var p1 = b("/tmp/")
+    std::append_bytes(&mut p1, &n1)
+    var p2 = b("/tmp/")
+    std::append_bytes(&mut p2, &n2)
+    let a = read_back(&p1)
+    let c = read_back(&p2)
+    remove(&p1)
+    remove(&p2)
+    match r {
+        Ok(rep) => { return rep.files == 2 && rep.skipped == 2 && rep.bytes == 40003 && same(&a, "one") && std::bytes_eq(&c, &d2) }
+        Err(e) => { return false }
+    }
+}
+
+fn test_zip_extract_all_refuses_slip() -> bool {
+    let pre = tmp_name("zslip")
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    var n1 = std::clone_bytes(&pre)
+    std::append_str(&mut n1, "-ok")
+    let r1 = shard::zip_add(&mut w, &n1, &b("one"), &shard::zip_options(), &mut out)
+    let r2 = shard::zip_add(&mut w, &b("..\\..\\evil"), &b("x"), &shard::zip_options(), &mut out)
+    finish_zip(&mut w, &mut out)
+    var z = zip_of(out)
+    let r = shard::zip_extract_all(&mut z, &b("/tmp"), false)
+    var p1 = b("/tmp/")
+    std::append_bytes(&mut p1, &n1)
+    let a = read_back(&p1)
+    return code_of(r) == 26 && same(&a, "<missing>")
+}
+
+fn test_zip_extract_all_refuses_absolute() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let r2 = shard::zip_add(&mut w, &b("/tmp/abs"), &b("x"), &shard::zip_options(), &mut out)
+    finish_zip(&mut w, &mut out)
+    var z = zip_of(out)
+    let r = shard::zip_extract_all(&mut z, &b("/tmp"), false)
+    return code_of(r) == 26
+}
+
+fn test_zip_extract_all_bad_crc_stops() -> bool {
+    let pre = tmp_name("zcrc")
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    var o = shard::zip_options()
+    o.method = 0
+    let r1 = shard::zip_add(&mut w, &pre, &b("payload"), &o, &mut out)
+    finish_zip(&mut w, &mut out)
+    let at = 30 + len(pre)
+    out[at] = 'P' + 1
+    var z = zip_of(out)
+    let r = shard::zip_extract_all(&mut z, &b("/tmp"), false)
+    var p = b("/tmp/")
+    std::append_bytes(&mut p, &pre)
+    remove(&p)
+    return code_of(r) == 22
+}
+
+// ------------------------------------------------------------ more ZIP
+
+fn test_zip_msdos_made_by() -> bool {
+    // An archive made on MS-DOS: no Unix mode; the directory attribute still counts.
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let r = shard::zip_add_dir(&mut w, &b("d"), &shard::zip_options(), &mut out)
+    let r2 = shard::zip_add(&mut w, &b("f"), &b("x"), &shard::zip_options(), &mut out)
+    finish_zip(&mut w, &mut out)
+    let c = central_at(&out)
+    out[c + 5] = 0
+    let second = c + 46 + 2
+    out[second + 5] = 0
+    let z = zip_of(out)
+    return z.entries[0].unix_mode == 0 && z.entries[0].is_dir && !z.entries[1].is_dir && z.entries[1].unix_mode == 0
+}
+
+fn test_zip_dir_attribute_without_slash() -> bool {
+    var w = shard::zip_writer_new()
+    var out: bytes = seq_new()
+    let r = shard::zip_add(&mut w, &b("folder"), &b(""), &shard::zip_options(), &mut out)
+    finish_zip(&mut w, &mut out)
+    let c = central_at(&out)
+    out[c + 5] = 0
+    out[c + 38] = 16
+    let z = zip_of(out)
+    return z.entries[0].is_dir
+}
+
+fn test_source_close_owned() -> bool {
+    let p = tmp_path("close.bin")
+    let w = shard::write_file(&p, &b("0123456789"), false)
+    var good = false
+    match shard::source_open(&p) {
+        Ok(src) => {
+            var s = src
+            var out: bytes = seq_new()
+            let r = shard::source_read_at(&mut s, 5, 5, &mut out)
+            good = same(&out, "56789") && s.owns_fd && s.size == 10
+            shard::source_close(s)
+        }
+        Err(e) => { }
+    }
+    remove(&p)
+    return good
+}
+
+fn test_tar_extract_finish_reports_truncation() -> bool {
+    let pre = tmp_name("fin")
+    let arc = extract_tar_named(&pre)
+    var x = shard::tar_extractor_new(&b("/tmp"), false, &shard::tar_limits())
+    let r = shard::tar_extract_chunk(&mut x, arc[0:700])
+    let fin = shard::tar_extract_finish(&mut x)
+    var pa = b("/tmp/")
+    std::append_bytes(&mut pa, &pre)
+    std::append_str(&mut pa, "-a.txt")
+    let a = read_back(&pa)
+    remove(&pa)
+    return ok(r) == false && code_of(r) == 0 && code_of(fin) == 1 && same(&a, "alpha")
+}
+
+// ------------------------------------------------------------- fixtures
+
+// Generated by gen_fixtures.py from archives written by GNU tar 1.35,
+// bsdtar, Python tarfile/zipfile, Info-ZIP zip 3.0 and 7-Zip.
+// Each is gzip-compressed and hex-encoded; `fixture` expands it.
+
+// gnu_gnu: 20480 bytes
+fn fx_gnu_gnu() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ffedda6570d3601807f0e030dc1d82dbd626690467b81577275bdbb5ac025dc786bbbbbbeb70771fee")
+    std::append_str(&mut h, "eeeeeeeee9c607368ef5f6211923ffdff5ee6d2fb9ebe5fe7d9ebccfa566a3d5ead0b8425d847c2809cfb2ee9516382ae233")
+    std::append_str(&mut h, "c53391ab1bcd1134cb31ac20502c251da7699ee309922214101ce4129d244988568bbf3186f3a4d34c26e2bf6376e7ef4d86")
+    std::append_str(&mut h, "389c568317016a63169d06b9bfc363fd4b351fb5fe198ea60892362bd09c545eff568b3d5089fc05418855fe3a812019e42f")
+    std::append_str(&mut h, "3b83c5a955247f8ef3903fcbf13cc73111f953bcb4901ceeffb2d368355a5fbdc31ea097af11fcd6ff23b28eb6520cc547f9")
+    std::append_str(&mut h, "2db8f77f144d907a25f3773a1c31b6194fc7e371fd5ba5f87dec7144e6f60e719f7f64fd5331cc7f4cd4fbbf8ea33906f39f")
+    std::append_str(&mut h, "22fb3f297bd22eda8c18fe545bff41c17eb2ee0163bfffa375028dfd9f92f91b4497a8f1b3d865dbff517fedffb4bbe74b89")
+    std::append_str(&mut h, "33024bffdaff496fd1ff95912061a2c44992264b9ec22b65aad469d2a64b9f2163a6cc59b266cb9e2367aedc79f292f9f217")
+    std::append_str(&mut h, "2858a87091a2c58a97f0f6d168a56c7452a50a254b952e53b65cf90abe152b55ae52b55af51a356bd5d6d7a95baf7e83868d")
+    std::append_str(&mut h, "1a3769daac798b96ad5ab769dbaebde8e76f309a02cc960e81569bddd1b19333c815dc3924b44bd76edd7bf4ecd5bb4fdf7e")
+    std::append_str(&mut h, "fd070c1c3478c8d061c3478c1c357accd871e3274c9c3479cad469d367cc9c357bcedc79f3172c5cb4386cc9d265cb57ac5c")
+    std::append_str(&mut h, "b57acdda75eb376cdcb479cbd66ddb77ecdcb57b4ff8de7dfb0f1c3c74f8c8d163c74f9c3c75faccd973e72f5cbc74f9cad5")
+    std::append_str(&mut h, "6bd76fdcbc75fbcedd7bf71f3c7cf4f8c9d367cf5fbc7cf5facddb77ef3f7cfcf4f9cbd76fdf7fe0fa557efd2af72fccff34")
+    std::append_str(&mut h, "c7fe39ffeb30ff2b79ffb7c90b53be8af3f7fcfc878d3eff4b2fecff9460b3e0b1af9af98ba6f0b0b8feff07c5477ffe27cd")
+    std::append_str(&mut h, "8ba87fc5f2470700000000000000000000000000000000000000000088177e026317016f00500000")
+    return fixture(&h)
+}
+
+// gnu_pax: 20480 bytes
+fn fx_gnu_pax() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ffed9b0570135918c7831c120ef7c316b792ee7b2b2f018abbbbc3b16d521a4852485328eeeeeeaec5")
+    std::append_str(&mut h, "dded70b73bb88373dcddfd8532d06ea72ded74df94e6fbcd64926c5e6692f9f2ffffbfefedc6e0dd4009a96151cc16679077")
+    std::append_str(&mut h, "80c5660b34b8425cba7885a7c8a2f8e99ea2bee77922ea90286191105e741f47983ed571213a060407b91427fd283acf44e0")
+    std::append_str(&mut h, "39c565b55b7c1031116cc444c6068c082f9bb084f4f455bfc8afca2659968d58af03be7b34927c54fa4744faac7b197fd53f")
+    std::append_str(&mut h, "9254fa4704c93a8e67a97fc566f5b344b38e2ef3f74fa4f5f7e2ba053a6d6610b4e7618890ff8ad3acadfebf31ff111231e4")
+    std::append_str(&mut h, "3fe43fa0b9ff6b23f9d8e53f559faaff97e8320eb1684e3c3cff23f8bfcdeae89440fc5f46e0ffe0ff80d66824f948fa2784")
+    std::append_str(&mut h, "c4caffe9720e83ffb3f57fb3d5a971fe47e3ffa224cb9284c3fc9fbe01fc1ffc1fd01a2a796f26fe2f4931f87f78fd53bba0")
+    std::append_str(&mut h, "fdbfc452ff1eeaffeefa879f00021d1d4a39e29998fc5f4042c4fc1704f79630f83f039028709d1557808ffb87a049f5bf15")
+    std::append_str(&mut h, "779fa78f531c190941c808711457fd6b5df630fdf3d19cffc12afd4b981e82f33f2ce63f5a7bcea1d82d201f8fd57fb8fc0f")
+    std::append_str(&mut h, "0af64d10f39f08e77f60fe03d8e89f8a5ed31930f6f31fed4a11cc7f2ceb1f7e17507129065fab83adff0b041311851d4702")
+    std::append_str(&mut h, "e261fe4bb8feffe901f87f62d27fbc8b5ead7f3ecaf90fb9673e95fe791ee63f3624499a2cf90f2952a64aad4ff363da74e9")
+    std::append_str(&mut h, "3364cc94394bd66cd973e4fc2957ee3c79f371f90b142c54b848d162c54b94f42a65f0a6b3ba40939a184da5cb94f52957be")
+    std::append_str(&mut h, "42c54a95ab54ad56bd46cd5ab5ebd4ad57bf41c3468d9b346dd6bc45cb56addbb46df7737bc5d7cf6cf1ef1060edd8c96677")
+    std::append_str(&mut h, "0476eee20c720577ed16d2bd47cf5ebdfbf4edd77fc0c04183870c1d367cc4c851a3c78c1d377ec2c44993a74c9d367dc6cc")
+    std::append_str(&mut h, "59b3e7cc9d377fc1c2458b972c5d16ba7cc5ca55abd7ac5db77ec3c64d9bb76cddb67dc7ce5dbbf7ecfd65dffe03070f1d3e")
+    std::append_str(&mut h, "72f4d8f113274f9d3e73f6dcafbf9dbff0fb1f172ffdf9d7dffffcfbdfff97af5cbd76fdc6cd5bb7efdcbd77ffc1c3478f9f")
+    std::append_str(&mut h, "3c7df6fcc5cb57afdfbc7df7fe037c7f0ffffee0ffeafecf1edfc4d4ff6119a9f6ff30413cf47f2c40887cddff77ff10ecda")
+    std::append_str(&mut h, "12f75d7e13bd61099a4e6df4af65cd63befe5354effff34482fe8f05762bfcedc3938970fd979fe2bf3f94fdff3f1192d5d7")
+    std::append_str(&mut h, "ff097439e43f8bfc3786c5ff97d2ebe18c8027a191e4a3d27f14f91f49ff08f390ffccea0fba050000000000000000008044")
+    std::append_str(&mut h, "cd4787bef1cf00500000")
+    return fixture(&h)
+}
+
+// gnu_ustar: 10240 bytes
+fn fx_gnu_ustar() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ffedd54d0ac2301086e1ac3d450f209a3433c979d4b6b450116a458f6faa6e5ca8ab883fefb3194266")
+    std::append_str(&mut h, "1118be495bf7fd6e319e46938f4d82c8545d547b39db505eebc4a971a2a5c468c5a67be7a20ba6b0e60d0efb7135a4a7acfa")
+    std::append_str(&mut h, "6e533fe94b6d4d637e4e3bcd7f5e1c77435fcd0cfe4dd50dcbfd61bd3499f31f551fe73f65de896808aae535ffe29d2994fc")
+    std::append_str(&mut h, "67b7cdebf2b3bcdcff56eef7bf0f5efc97efff5bb03e7efe1d6b1f00000000000000000000806f7706c98eceb000280000")
+    return fixture(&h)
+}
+
+// gnu_v7: 10240 bytes
+fn fx_gnu_v7() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ffcb48cdc9c9d72ba92861a01d300002331313106d686e6a00e61b9819416810303465303431353231")
+    std::append_str(&mut h, "3737303100c99b199b9b3228308c029a830c50fceb2894e717e5a4708d06c78803399979d9b4b60394c5cdcdcd71e77f609e")
+    std::append_str(&mut h, "47cdffe6c6c6660c0a461974289c467afe4f2c4aa147fce32dffb1c4bf81398382e168fcd31ca46416e9179726e9a7249624")
+    std::append_str(&mut h, "ea2565e6d12cfec1f18a35fe0d41716e686c6e646e62084e0bc0f83731331cadffe9021899985958d9d83938b9b87978f9f8")
+    std::append_str(&mut h, "050485844544c5c42524a5a46564e5e4151495945554d5d43534b5b47574f5f40d0c8d8c4d4ccdcc2d2cadac6d6cedec1d1c")
+    std::append_str(&mut h, "9d9c5d5cdddc3d3cbdbc7d7cfdfc030283824342c3c22322a3a26362e3e2131293925352d3d23332b3b27372f3f20b0a8b8a")
+    std::append_str(&mut h, "4b4acbca2b2aabaa6b6aebea1b1a9b9a5b5adbda3b3abbba7b7afbfa274c9c3479cad469d367cc9c357bcedc79f3172c5cb4")
+    std::append_str(&mut h, "78c9d265cb57ac5cb57acdda75eb376cdcb479cbd66ddb77ecdcb57bcfde7dfb0f1c3c74f8c8d163c74f9c3c75faccd973e7")
+    std::append_str(&mut h, "2f5cbc74f9cad56bd76fdcbc75fbcedd7bf71f3c7cf4f8c9d367cf5fbc7cf5facddb77ef3f7cfcf4f9cbd76fdf7ffcfcf5fb")
+    std::append_str(&mut h, "cfdf7fff47fd3fc2fd3f0a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a")
+    std::append_str(&mut h, "46c1300200a33ee85e00280000")
+    return fixture(&h)
+}
+
+// gnu_oldgnu_sparse: 10240 bytes
+fn fx_gnu_oldgnu_sparse() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ffedd4d10ac220148061af7b0a1f20e29ca5db83f404a36d1448c5b6a8c74f190575d145b0b6e8ff2e")
+    std::append_str(&mut h, "548ea272e4d89dcab6abcda8444572e78c8868e125f531900d7de4f3b551e7335714e224ce6bee558ddd982f38777dd95a6b")
+    std::append_str(&mut h, "cab0dfbecb435cd634a36427c934b54f19b9c71fe3c1e707a48d30b1fa50cdea3ebb3a84e3aabff613d6bfa87fa9fff80114")
+    std::append_str(&mut h, "c6ca5fd4ff0cde7f692fc736540bca130000000000000000000000e0e7dc001736e67700280000")
+    return fixture(&h)
+}
+
+// gnu_pax_sparse: 10240 bytes
+fn fx_gnu_pax_sparse() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ffedd44d6ac330100560ad750a9fc096463f132dbc6dbb2a85d20388440117c729760aa1a7af1cb760")
+    std::append_str(&mut h, "5ce8cac9a27ddf4662460b59c373593dc5f3438abbd40fd5f016fb2189b5a9cc5b7b59b3e5aac8b0d0d691655676ac6bed88")
+    std::append_str(&mut h, "44711637f03e9c629faf22fe27a2e2fef1a59c265f1ee2ebb1afb55c549b2e5795243faf76f190ea692f29cc3b7d8aedd07c")
+    std::append_str(&mut h, "a49af3708d34aa88a7261fd61c9836c49e4a22f28e1587b1bbfdd1d5ac7c20a7a580eb2aab3cb8e7cbdcee9a368d4fbf3181")
+    std::append_str(&mut h, "56fd15ccf2afd97de5ded377feb5f366917fcbca8942dd32ffb16db6bf7d6f3eb6dfffc1fc4b1fbc216958cb29ae0aa103b8")
+    std::append_str(&mut h, "92d4edf0080000000000000000000000000000b0ba4f319c5f3f00280000")
+    return fixture(&h)
+}
+
+// bsd_pax: 8704 bytes
+fn fx_bsd_pax() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ffed98416e8330104559730a1fa04d66ecc14316d977992b58812651094494a8b952cfd18bd569daa8")
+    std::append_str(&mut h, "a56a53a4980a316f638159180dcfdfc3c21dee7297e5f5749d174535690e4d746d00c012a9e308c0a711e1fdfaed1e29a444")
+    std::append_str(&mut h, "1333108002348418a943d403fbc7c6d57e29fb0bcfad2ebfa4479dc78160402d9bcd369f23cf58a79aad9e68b4336b6daa63")
+    std::append_str(&mut h, "3febbecf32d8994e308e84c113cefa0efe63d2f21fc9984881f8df4ffd6fd453551799083d3e16e7fc5fbafb97e77fc97f44")
+    std::append_str(&mut h, "dbce7f8b20f9df0798aa9d6bd6f373f56339118c8970d677c87f68fb8fd62492ffbdd55fbc95fc9f169bf22198ffccdca5ff")
+    std::append_str(&mut h, "d76448f25ffa7f2134e1acefe0bff7a5e5bf41efbfeee3e7c4c8fdffb4ff57e5eab6bc3a1fe73ff8b9fe06cdd7fa1bb29607")
+    std::append_str(&mut h, "beff679b7a10fd1f995303e8d71bea13f81bbf359f2933622a711460ff0f5ef2cbfefbfdbee57fa28106deff0dc4ff63fd55")
+    std::append_str(&mut h, "e9b6b9e8230882302a5e016e238b3700220000")
+    return fixture(&h)
+}
+
+// py_gnu_big: 10240 bytes
+fn fx_py_gnu_big() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ffedd54b0ac2301485e1bb946c4048681e53e7ba06a1ad548382d0eadc85b88aaec41d697d54c59193")
+    std::append_str(&mut h, "4a4bff6f72ef2c098743b2b89ac465255dd20d6fad1c9bbd3e2fee53e6b3a97e49e4f276d2c6263e88d2f207876a9f964ac9")
+    std::append_str(&mut h, "48a5592e18af7c5d767e46dbff67d9bfe7e76e82bbedc13b2b2a1952ff1fd76f1f6286927fb6ddf4337f23ca927fe78a58ec")
+    std::append_str(&mut h, "fa97bf77bee9bfe7ff0700000000000000000000e027575d3d9b8d00280000")
+    return fixture(&h)
+}
+
+// py_pax_global: 10240 bytes
+fn fx_py_pax_global() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ffedd5bd0ac2301486e1ccbd8a5c413ce7346975101c1dbd855883086d03da622fdf140711e95811fb")
+    std::append_str(&mut h, "3d4b7e08647a13b332abddc10ffbe04fe1aa66414f5323515ebce6e33e1397b9d267f505fdadf3d774bd5a265eeb2a364d68")
+    std::append_str(&mut h, "bbedb98e475f672cba6f7d13d23a53f0e7cc2ff42f1ffd0ba7fe07f43f3b11dd7497543b4b6e5d51ae37641cba5f8cd886d9")
+    std::append_str(&mut h, "ef18a32eac9dee9f5831b37596381751e3e9929426f43fffff8f0416adbbc71fe85fdede02a2d291fb72ff75ac7cbdc4ff1f")
+    std::append_str(&mut h, "0d000000000000000000000000fc93079b414cb000280000")
+    return fixture(&h)
+}
+
+// zip_basic: 1545 bytes
+fn fx_zip_basic() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ff0bf06666e1620081559d79e1c1252a5f78816c10e604e28cd49c9c7cbd928a12304347a13cbf2827")
+    std::append_str(&mut h, "852b0045cfee7309429c50f52c409c9399970dd787501ac2fc2d8c01098094a66416e9e356c10155515c9aa48f6ae505772f")
+    std::append_str(&mut h, "3f16a819d948aa72690b401ecacd84f85f04ecc01067dd40adfb0736883102b9cc0c0c02488e49492c49d44bcacc4b4e4849")
+    std::append_str(&mut h, "4a4b4c4d7efee0c9a3670f9f3e16171011121314159e3e61caa46913a74e0e0f08090a0b0c0dbe7ee1caa56b17af5e363730")
+    std::append_str(&mut h, "3132333435debe61cba66d1bb76e2e2f28292a2b2c2dfefee1cba76f1fbf7ee6e7e0e1e2e3e4e5eeefe8e9eaebecedf6f7f0")
+    std::append_str(&mut h, "f1f2f3f4f53e7fe2cca97327cf9ed6d7d0d1d2d3d4d55ebf62cdaa752bd7aececfc8c9cacbcccd7effe2cdab772fdfbe9e6f")
+    std::append_str(&mut h, "5078e98966f072dff986c5d7de58163f3f1bbfa1e0e22355efe9baf11b8baebe32cdbebef6fe86c2cbcf74a3b7e7dedf587c")
+    std::append_str(&mut h, "fd9d6df5f7b7f6051f2e3c5476ef97b52ffc74e5a571faf9b9fb0b3e5e7aaa1dbe3e767fe1e76b6fadcbdfdfadfff0e1e263")
+    std::append_str(&mut h, "75fff9b6f51f3f5d7d6d9e7f7fefff0f1f2f3fd78fdf5ffbffe3e7ebefedebffff4d97f8fabfe39b3d036a84be29986f05e2")
+    std::append_str(&mut h, "81702b340c73f2f3d275f3060880a21ae40085bcc4dc545882e78038f6d21b974e36a023d9a0893e3931edf04a90063003a8")
+    std::append_str(&mut h, "9891498e19779e0201507259d2c8809cc3d0b5a1672b18f8bfd0049ac9907560cb5d1020c0f0d6311e9ed770ebe040d1d188")
+    std::append_str(&mut h, "92f7505d869efb101e5a4edfbc087118ee9c08030d8d268c98f912dd5be86910e6ad058d154c832445c29d8c232522624295")
+    std::append_str(&mut h, "19295d0678b3b241a298836112d02f4140497e86c4a2e48cccb25485e4fcdcdcd4bc1200d6168c9009060000")
+    return fixture(&h)
+}
+
+// zip_unix: 1946 bytes
+fn fx_zip_unix() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ff0bf06666e1620081559d79e1c1252a5f78816c10e6649061c848cdc9c9d72ba928090de1646066f8")
+    std::append_str(&mut h, "189c7a2a5a21bbb4829b8191e50533030398002bd25128cf2fca49e10a40316ff7b904214eb05940b540f37232f3b2091a05")
+    std::append_str(&mut h, "b20f614c08f3b730062400322625b3481f6c4c43d4ee142cc6e0d6cd01d55d5c9a44a409206f5c70f7f26301dbcdc0908d64")
+    std::append_str(&mut h, "422e6d01a180cfcd8484b708d86321ceba815af70f6c1063047281b202480e4d492c49d44bcacc83982610178fc5b4e48494")
+    std::append_str(&mut h, "a4b4c4d4e4e70f9e3c7af6f0e96371011121314151e1e913a64c9a3671eae4f08090a0b0c0d0e0eb17ae5cba76f1ea657303")
+    std::append_str(&mut h, "1323334353e3ed1bb66cdab671ebe6f28292a2b2c2d2e2ef1fbe7cfaf6f1eb677e0e1e2e3e4e5eeefe8e9eaebecede6e7f0f")
+    std::append_str(&mut h, "1f2f3f4f5feff327ce9c3a77f2ec697d0d1d2d3d4d5dedf52bd6ac5ab772edeafc8c9cacbcccdcecf72fdebc7af7f2edebf9")
+    std::append_str(&mut h, "0685979e68062ff79d6f587ced8d65f1f3b3f11b0a2e3e52f59eae1bbfb1e8ea2bd3eceb6bef6f28bcfc4c377a7beefd8dc5")
+    std::append_str(&mut h, "d7dfd9567f7f6b5ff0e1c24365f77e59fbc24f575e1aa79f9fbbbfe0e3a5a7dae1eb63f7177ebef6d6bafcfdddfa0f1f2e3e")
+    std::append_str(&mut h, "56f79f6f5bfff1d3d5d7e6f9f7f7fefff0f1f273fdf8fdb5ff3f7ebefedebefeffdf7489afff3bbed9a325843705f3ad403c")
+    std::append_str(&mut h, "106e85866f4e7e5eba6ede0001424904e43885bcc4dc5458c6e48078e4d21b974e36a027d8a0193d3931edf04a4286811501")
+    std::append_str(&mut h, "0d62649263c655664880c5414970492388855482b0420cc6c869a8c6a1161912f09cfb7f610090841420844dc22c35602609")
+    std::append_str(&mut h, "30bc759c0ea42165082ba40420c1240e1493ae424d829427844dc32c4d90034c9c9181be650bbe80c455aa20a2a4a1f10092")
+    std::append_str(&mut h, "8311650c2ba48c21100ca87909110c0b1a159819064bce2290d2b0e626e4187d09cb36f88d636583242d0e862020df089432")
+    std::append_str(&mut h, "1800386679499a070000")
+    return fixture(&h)
+}
+
+// zip_store: 129 bytes
+fn fx_zip_store() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ff0bf06666e1620081559d79e1c1252a5f78816c10e604e28cd49c9c7cbd928a12304347a13cbf2827")
+    std::append_str(&mut h, "852bc09b91498e19b72e1858d2c8806c4680372b1b48801108cd81b409581100ed214d7481000000")
+    return fixture(&h)
+}
+
+// zip_fz: 237 bytes
+fn fx_zip_fz() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ff0bf06666d1650081559d79e1c1252a5ffe430127830843466a4e4ebe5e494509238300032f0304c0")
+    std::append_str(&mut h, "68b0a48e42797e514e0a57803723931c33aa492085109378c0e28c40bca411ae15622e07dcbc006f36361d281b66144c1b32")
+    std::append_str(&mut h, "ed0ca53d10fad841743792ba006f5636089b11ac1ee40c0606007a3d2785ed000000")
+    return fixture(&h)
+}
+
+// zip_enc: 157 bytes
+fn fx_zip_enc() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ff0bf06666e162e064606058d599171e5ca2f24512c8e605629058466a4e4ebe5e4945c9dfafa5caaf")
+    std::append_str(&mut h, "17ddb7b9c9f27caffa7b5ea3195c05ea9fe78be5e80778b37320eb0af066649263c66d22083002f192460664f303bc59d920")
+    std::append_str(&mut h, "528c0ce62063c00a01f08446bb9d000000")
+    return fixture(&h)
+}
+
+// zip_bzip2: 623 bytes
+fn fx_zip_bzip2() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ff0bf06666d1636060e0610871d60dd4ba7f60c35b4620979981410048a56416e9179726e9a7249624")
+    std::append_str(&mut h, "ea2565e639456598193a46aa0547be7d907d868181b1fe3f21b081318151ffffd7d00035a604067c80c987419881d1008f0a")
+    std::append_str(&mut h, "463506ce068619f854fc750850e165718cffc4d3bc90c34ba47561ff5f5ee7095f1c055d269a048aba4e2c4994749bb8a550")
+    std::append_str(&mut h, "d67de29746458f492613553d27952cd4f49ab465a3aef7a42f070d7d269b5c34f59d5cf2d0d26ff2968fb6fe93bf323a064c")
+    std::append_str(&mut h, "3115740d9c52aae8193465aba16ff094af8e8121534d034343a7962646864ddd5a181b3ef56b6362c434d389a991d34a1766")
+    std::append_str(&mut h, "464ddbba31377adad7838531d34d2f96c64e2f7d5819377debc7daf8e9df181b13669809b626ce2853ec4c9ab1cdb03779c6")
+    std::append_str(&mut h, "37c7892933cd02a7a6ce2c4b9c9936735be1dcf499df1a1766cc329bb8347356d9c29559b3b66d5c9b3debdbc18d39b3cd2e")
+    std::append_str(&mut h, "6ecd9d5df67067deec6d1ff7e6cffece78b0608eb9e0d1c239e58a278be66c373c5b3ce7bbe3c592b9e681574be79627de2c")
+    std::append_str(&mut h, "9bbbbdf06ef9dcef8d0f2be6994f7c5a39af7ce1cbaa79db37bead9ef7fde0c79af9e617bfd6ce2f7ff8b36efef68f7feb5b")
+    std::append_str(&mut h, "ef4cf41351b1ae90facc10e0cdc824c78c3b71c04043230396a412e0cdca068e1220b403d2d24c201e00ecf3a99d6f020000")
+    return fixture(&h)
+}
+
+// zip_pipe: 515 bytes
+fn fx_zip_pipe() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ff0bf06666e1620081559d79e1c1252a5f78816c10e604e28cd49c9c7cbd928a12304347a13cbf2827")
+    std::append_str(&mut h, "852b00a8470428cbc110e2ac1ba875ffc006314620979981410048a56416e9179726e9a7249624ea2565e62527a424a525a6")
+    std::append_str(&mut h, "263f7ff0e4d1b3874f1f8b0b880889098a0a4f9f3065d2b489532787078404850586065fbf70e5d2b58b572f9b1b98189919")
+    std::append_str(&mut h, "9a1a6fdfb065d3b68d5b3797179414951596167ffff0e5d3b78f5f3ff373f070f171f272f777f474f575f676fb7bf878f979")
+    std::append_str(&mut h, "fa7a9f3f71e6d4b993674feb6be868e969ea6aaf5fb166d5ba956b57e767e464e565e666bf7ff1e6d5bb976f5fcf3728bcf4")
+    std::append_str(&mut h, "443378b9ef7cc3e26b6f2c8b9f9f8ddf5070f191aaf774ddf88d45575f99665f5f7b7f43e1e567bad1db73ef6f2cbefeceb6")
+    std::append_str(&mut h, "fafb5bfb820f171e2abbf7cbda177ebaf2d238fdfcdcfd051f2f3dd50e5f1fbbbff0f3b5b7d6e5efefd67ff870f1b1baff7c")
+    std::append_str(&mut h, "dbfa8f9faebe36cfbfbff7ff878f979febc7efaffdfff1f3f5f7f6f5ffffa64b7cfddff1cd9e21c09b91498e1977c8830028")
+    std::append_str(&mut h, "5097343220c703441beec087818646132c5111e0cdca06926502c252205d01d2c9000051691ff503020000")
+    return fixture(&h)
+}
+
+// py_zip64: 247 bytes
+fn fx_py_zip64() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ff0bf06666d1656060e060589fbb3140e654a3f17f2860671061a83233d12ba9286164106088606200")
+    std::append_str(&mut h, "033e08c5b0fa948e8171e00a295577cf5593180280c68880c56bf7cf573f9fa420c90a64833017101797e417a5a6804c2ac8")
+    std::append_str(&mut h, "49cccc0bf06664d26546b515642cc80a76060468600491503780348930e3b603a1c91dc5c6006f563690381310e602e912b0")
+    std::append_str(&mut h, "2a00a87516e3f7000000")
+    return fixture(&h)
+}
+
+// sevenz: 737 bytes
+fn fx_sevenz() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ff0bf06666e16260e0606058d599177ee98d4b271b030303087302717262dae1957a25152560065700")
+    std::append_str(&mut h, "50b10803487588b56ea0d6fd031b5418815c6606060120959259a45f5c9aa49f925892a8979499f7f67c73a204507cc3c66d")
+    std::append_str(&mut h, "b9b791d135c55cbb13ebefd7fffbf79b9f81838587898b8d8f91939597999bbdbfa1a3a5a7a9abadafb1b3b5b7b9bbdddfc1")
+    std::append_str(&mut h, "c3c5c7c9cbcdcfd1d3d5d7d9dbfdfc811347ce1c3a75ecdcc19347cf1e3e7d5c5f41434547494b4d4f51535557595b7dfd82")
+    std::append_str(&mut h, "154bd62c5ab56cddc2954bd72e5ebd3c3f21232527292b2d2f31333537393bfdfd83174fde3c7af5ecddc3974fdf3e7efd5c")
+    std::append_str(&mut h, "5e40424446484a4c4e50525456585a7cfe841953e64c9a356ddec49953e74e9e3d3d3e20222426282a2c2e30323436383afc")
+    std::append_str(&mut h, "fe851b57ee5cba75eddec59b57ef5ebe7ddddec0c2c4c6c8caccced0d2d4d6d8da7cff861d5bf66cdab56ddfc69d5bf76ede")
+    std::append_str(&mut h, "bdbdbea0a2a4a6a8aaacaeb0b2b4b6b8bafcff871f5ffe7cfaf5eddfc79f9fffdffbaf1f00097e0648f00797a87ce105b279")
+    std::append_str(&mut h, "a1c19f919a93930f0a7e304347a13cbf282705180b8c4cf6ccb8224d850102141a963432204721178302588291011429b9c7")
+    std::append_str(&mut h, "dcc56f3132a00188d1b8a218617443a32e960847b1a16199e2c9ce6b386cc0e56564c7d733220500718e67050501d0adcc0c")
+    std::append_str(&mut h, "1240d9cd6015004537a680e1020000")
+    return fixture(&h)
+}
+
+// bsd_zip: 661 bytes
+fn fx_bsd_zip() -> bytes {
+    var h: bytes = seq_new()
+    std::append_str(&mut h, "1f8b08000000000002ff0bf066661161e000c2559d79e10c488093418121233527275fafa4a2a4b4829b8191e50533030398")
+    std::append_str(&mut h, "080de1656067f8189c7a2a5a211b844f7b9c3d79f27aa0c679fd539e0f991802bcd939824b54bef003cde105e200b82d21ce")
+    std::append_str(&mut h, "ba81c8b608006d49c92cd22f2e4dd24f492c49d44bcaccc36a99405c3cccb2e48494a4b4c4d4e4e70f9e3c7af6f0e9637101")
+    std::append_str(&mut h, "1121314151e1e913a64c9a3671eae4f08090a0b0c0d0e0eb17ae5cba76f1ea6573031323334353e3ed1bb66cdab671ebe6f2")
+    std::append_str(&mut h, "8292a2b2c2d2e2ef1fbe7cfaf6f1eb677e0e1e2e3e4e5eeefe8e9eaebecede6e7f0f1f2f3f4f5feff327ce9c3a77f2ec697d")
+    std::append_str(&mut h, "0d1d2d3d4d5dedf52bd6ac5ab772edeafc8c9cacbcccdcecf72fdebc7af7f2edebf90685979e68062ff79d6f587ced8d65f1")
+    std::append_str(&mut h, "f3b3f11b0a2e3e52f59eae1bbfb1e8ea2bd3eceb6bef6f28bcfc4c377a7beefd8dc5d7dfd9567f7f6b5ff0e1c24365f77e59")
+    std::append_str(&mut h, "fbc24f575e1aa79f9fbbbfe0e3a5a7dae1eb63f7177ebef6d6bafcfdddfa0f1f2e3e56f79f6f5bfff1d3d5d7e6f9f7f7feff")
+    std::append_str(&mut h, "f0f1f273fdf8fdb5ff3f7ebefedebefeffdf7489afff3bbed983c35cebfe810d628cc0606506853923930833226e91e38393")
+    std::append_str(&mut h, "41021e034b1a4124ee9866656004c534b271a04844b64a00c9b886c6342049304a41a602a334c09b950da48b09089702e95b")
+    std::append_str(&mut h, "2013190015061fb195020000")
+    return fixture(&h)
+}
